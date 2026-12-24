@@ -1,0 +1,43 @@
+[package]
+name = "qemu-tests"
+description = "Tests and benchmarks that run on emulated microcontrollers"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+test = false
+bench = false
+doctest = false
+
+[[test]]
+name = "kernel"
+harness = false
+
+[[test]]
+name = "stack_overflow"
+harness = false
+
+[[test]]
+name = "irq_ceiling"
+harness = false
+
+[[test]]
+name = "restart"
+harness = false
+
+[[bench]]
+name = "instructions"
+harness = false
+
+[[bench]]
+name = "stack_usage"
+harness = false
+
+[dependencies]
+ucosiii-rs = { path = ".." }
+
+cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
+cortex-m-rt = "0.7"
+cortex-m-semihosting = "0.6"
+critical-section = "1"

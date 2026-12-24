@@ -1,0 +1,7 @@
+# Applies to cargo commands run in this directory.
+
+[build]
+target = "thumbv7em-none-eabihf"
+
+[target.'cfg(all(target_arch = "arm", target_os = "none"))']
+runner = "./run.sh"

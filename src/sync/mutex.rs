@@ -1,285 +1,276 @@
-//! Mutex implementation with priority inheritance
-//!
-//! Mutexes provide mutual exclusion with automatic priority boosting
-//! to prevent priority inversion.
+#![allow(unsafe_code)]
 
-use core::ptr::NonNull;
+use core::{
+    cell::UnsafeCell,
+    marker::PhantomData,
+    ops::{Deref, DerefMut},
+    ptr,
+    sync::atomic::{AtomicU8, Ordering::Relaxed},
+};
 
-use crate::critical::{critical_section, is_isr_context};
-use crate::error::{OsError, OsResult};
-use crate::kernel;
-use crate::sched;
-use crate::sem::PendList;
-use crate::task::OsTcb;
-use crate::types::{OsNestingCtr, OsObjType, OsOpt, OsPendOn, OsPendStatus, OsPrio, OsTaskState, OsTick, opt};
+use crate::{
+    critical::{self, Cs, CsCell},
+    error::{Error, Result},
+    kernel, port,
+    task::TaskHandle,
+    tcb::{Outcome, State, TaskRef, WaitQueue},
+    time::Ticks,
+};
 
-/// Mutex with priority inheritance
-pub struct OsMutex {
-    /// Object type marker
-    obj_type: OsObjType,
-    /// List of tasks waiting on this mutex
-    pend_list: PendList,
-    /// Task that owns the mutex
-    owner: Option<NonNull<OsTcb>>,
-    /// Nesting counter
-    nesting_ctr: OsNestingCtr,
-    /// Name for debugging
-    #[cfg(feature = "defmt")]
-    name: &'static str,
+/// The locking part of a mutex: ownership and priority inheritance.
+pub(crate) struct RawMutex {
+    pub waiters: WaitQueue,
+    /// Set as long as there are waiters.
+    pub owner: CsCell<Option<TaskRef>>,
+    /// The next mutex that belongs to the same owner, see [`Tcb::owned`](crate::tcb::Tcb::owned).
+    pub next_owned: CsCell<Option<&'static RawMutex>>,
 }
 
-impl OsMutex {
-    /// Create a new mutex
-    pub const fn new() -> Self {
-        OsMutex {
-            obj_type: OsObjType::Mutex,
-            pend_list: PendList::new(),
-            owner: None,
-            nesting_ctr: 0,
-            #[cfg(feature = "defmt")]
-            name: "",
+impl RawMutex {
+    const fn new() -> Self {
+        RawMutex {
+            waiters: WaitQueue::new(),
+            owner: CsCell::new(None),
+            next_owned: CsCell::new(None),
         }
     }
 
-    /// Initialize the mutex
-    pub fn create(&mut self, _name: &'static str) -> OsResult<()> {
-        if is_isr_context() {
-            return Err(OsError::CreateIsr);
-        }
-
-        critical_section(|_cs| {
-            self.obj_type = OsObjType::Mutex;
-            self.pend_list.init();
-            self.owner = None;
-            self.nesting_ctr = 0;
-            #[cfg(feature = "defmt")]
-            {
-                self.name = _name;
+    fn lock(&'static self, timeout: Option<Ticks>) -> Result<()> {
+        kernel::wait(State::WaitingForMutex(self), timeout, |cs| {
+            if port::in_isr() {
+                return Err(Error::InIsr);
             }
-            Ok(())
-        })
-    }
-
-    /// Acquire the mutex
-    ///
-    /// If the mutex is owned by a lower-priority task, the owner's priority
-    /// is temporarily boosted to prevent priority inversion.
-    ///
-    /// # Arguments
-    /// * `timeout` - Maximum ticks to wait
-    /// * `opt` - Pend options
-    pub fn pend(&mut self, timeout: OsTick, pend_opt: OsOpt) -> OsResult<()> {
-        if is_isr_context() {
-            return Err(OsError::PendIsr);
-        }
-
-        if !kernel::KERNEL.is_running() {
-            return Err(OsError::OsNotRunning);
-        }
-
-        if self.obj_type != OsObjType::Mutex {
-            return Err(OsError::ObjType);
-        }
-
-        critical_section(|_cs| {
-            let cur_tcb_ptr = unsafe { kernel::tcb_cur_ptr() }.ok_or(OsError::TcbInvalid)?;
-            
-            if self.owner.is_none() {
-                self.owner = Some(cur_tcb_ptr);
-                self.nesting_ctr = 1;
-                return Ok(());
-            }
-
-            // Check if current task already owns it
-            if self.owner == Some(cur_tcb_ptr) {
-                if self.nesting_ctr == OsNestingCtr::MAX {
-                    return Err(OsError::MutexOvf);
+            let task = kernel::current(cs);
+            match self.owner.get(cs) {
+                None => {
+                    self.set_owner(cs, task);
+                    Ok(true)
                 }
-                self.nesting_ctr += 1;
-                return Ok(());
-            }
-
-            // Mutex is owned by another task
-            if pend_opt & opt::PEND_NON_BLOCKING != 0 {
-                return Err(OsError::PendWouldBlock);
-            }
-
-            if kernel::KERNEL.sched_lock_nesting() > 0 {
-                return Err(OsError::SchedLocked);
-            }
-
-            // Priority inheritance
-            let cur_tcb = unsafe { cur_tcb_ptr.as_ref() };
-            let cur_prio = cur_tcb.prio;
-
-            if let Some(owner_ptr) = self.owner {
-                let owner = unsafe { &mut *owner_ptr.as_ptr() };
-                if cur_prio < owner.prio {
-                    if owner.task_state == OsTaskState::Ready {
-                        unsafe { sched::os_rdy_list_change_prio(owner_ptr, cur_prio) };
-                    } else {
-                        owner.prio = cur_prio;
-                    }
-                }
-            }
-
-            // Block current task
-            unsafe {
-                let cur_tcb = &mut *cur_tcb_ptr.as_ptr();
-
-                sched::os_rdy_list_remove(cur_tcb_ptr);
-
-                cur_tcb.pend_on = OsPendOn::Mutex;
-                cur_tcb.pend_status = OsPendStatus::Ok;
-                cur_tcb.pend_obj_ptr = self as *const _ as *const ();
-                cur_tcb.tick_remain = timeout;
-
-                if timeout > 0 {
-                    cur_tcb.task_state = OsTaskState::PendTimeout;
-                } else {
-                    cur_tcb.task_state = OsTaskState::Pend;
-                }
-
-                self.pend_list.insert_by_prio(cur_tcb_ptr);
-            }
-
-            sched::os_sched();
-
-            unsafe {
-                let cur_tcb = cur_tcb_ptr.as_ref();
-                match cur_tcb.pend_status {
-                    OsPendStatus::Ok => Ok(()),
-                    OsPendStatus::Timeout => Err(OsError::Timeout),
-                    OsPendStatus::Abort => Err(OsError::PendAbort),
-                    OsPendStatus::Del => Err(OsError::ObjDel),
-                }
+                Some(owner) if ptr::eq(owner, task) => Err(Error::AlreadyOwned),
+                Some(_) => Ok(false),
             }
         })
     }
 
-    /// Release the mutex
+    /// Passes the mutex on to the most urgent waiter. Must be called by the owner.
+    fn unlock(&'static self) {
+        critical::with(|cs| {
+            let Some(owner) = self.owner.get(cs) else { return };
+            self.clear_owner(cs, owner);
+            // Without waiters, the owner cannot have inherited anything through this mutex.
+            let Some(heir) = self.waiters.front(cs) else { return };
+            self.set_owner(cs, heir);
+            kernel::end_wait(cs, heir, Outcome::Done);
+            kernel::update_priority(cs, owner);
+            kernel::reschedule(cs);
+        });
+    }
+
+    fn set_owner(&'static self, cs: Cs<'_>, task: TaskRef) {
+        self.owner.set(cs, Some(task));
+        self.next_owned.set(cs, task.owned.replace(cs, Some(self)));
+    }
+
+    fn clear_owner(&'static self, cs: Cs<'_>, owner: TaskRef) {
+        self.owner.set(cs, None);
+        // Mutexes are usually released in reverse order, so this is found at once.
+        let mut slot = &owner.owned;
+        while let Some(mutex) = slot.get(cs) {
+            if ptr::eq(mutex, self) {
+                return slot.set(cs, self.next_owned.replace(cs, None));
+            }
+            slot = &mutex.next_owned;
+        }
+    }
+
+    fn owner(&self) -> Option<TaskHandle> {
+        critical::with(|cs| self.owner.get(cs)).and_then(TaskHandle::new)
+    }
+}
+
+/// Protects data shared by tasks, with priority inheritance.
+///
+/// While a task waits for the mutex, the owner runs at the priority of that task if it is more
+/// urgent than its own. This works across several mutexes and through chains of owners which are
+/// waiting for other mutexes themselves.
+///
+/// ```no_run
+/// use ucosiii::sync::Mutex;
+///
+/// static TOTAL: Mutex<u32> = Mutex::new(0);
+///
+/// fn add(n: u32) -> ucosiii::Result<()> {
+///     *TOTAL.lock()? += n;
+///     Ok(())
+/// }
+/// ```
+pub struct Mutex<T: ?Sized> {
+    raw: RawMutex,
+    data: UnsafeCell<T>,
+}
+
+// SAFETY: only one task at a time has access to the data. `T` need not be `Sync` for that, but it
+// must be `Send` as the task can be a different one each time.
+unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
+
+impl<T> Mutex<T> {
+    /// Creates an unlocked mutex.
+    pub const fn new(value: T) -> Self {
+        Mutex { raw: RawMutex::new(), data: UnsafeCell::new(value) }
+    }
+}
+
+impl<T: ?Sized> Mutex<T> {
+    /// Locks the mutex, waiting for as long as necessary.
     ///
-    /// If the current task's priority was boosted due to priority inheritance,
-    /// it is restored to its base priority.
-    pub fn post(&mut self, post_opt: OsOpt) -> OsResult<()> {
-        if is_isr_context() {
-            return Err(OsError::AcceptIsr);
-        }
-
-        if !kernel::KERNEL.is_running() {
-            return Err(OsError::OsNotRunning);
-        }
-
-        if self.obj_type != OsObjType::Mutex {
-            return Err(OsError::ObjType);
-        }
-
-        critical_section(|_cs| {
-            let cur_tcb_ptr = unsafe { kernel::tcb_cur_ptr() }.ok_or(OsError::TcbInvalid)?;
-
-            if self.owner != Some(cur_tcb_ptr) {
-                return Err(OsError::MutexNotOwner);
-            }
-
-            if self.nesting_ctr > 1 {
-                self.nesting_ctr -= 1;
-                return Ok(());
-            }
-
-            // Unlock completely
-            self.nesting_ctr = 0;
-
-            // Restore owner's priority if it was boosted
-            let cur_tcb = unsafe { &mut *cur_tcb_ptr.as_ptr() };
-            if cur_tcb.prio != cur_tcb.base_prio {
-                if cur_tcb.task_state == OsTaskState::Ready {
-                    unsafe { sched::os_rdy_list_change_prio(cur_tcb_ptr, cur_tcb.base_prio) };
-                }
-                cur_tcb.prio = cur_tcb.base_prio;
-            }
-
-            if let Some(waiter_ptr) = self.pend_list.head() {
-                let waiter = unsafe { &mut *waiter_ptr.as_ptr() };
-
-                self.pend_list.remove(waiter_ptr);
-
-                waiter.pend_on = OsPendOn::Nothing;
-                waiter.pend_status = OsPendStatus::Ok;
-                waiter.pend_obj_ptr = core::ptr::null();
-                waiter.tick_remain = 0;
-                waiter.task_state = OsTaskState::Ready;
-
-                self.owner = Some(waiter_ptr);
-                self.nesting_ctr = 1;
-
-                unsafe { sched::os_rdy_list_insert(waiter_ptr) };
-
-                if post_opt & opt::POST_NO_SCHED == 0 {
-                    sched::os_sched();
-                }
-            } else {
-                self.owner = None;
-            }
-
-            Ok(())
-        })
+    /// Fails with [`Error::AlreadyOwned`] if the calling task has locked it already. See
+    /// [`ReentrantMutex`] if you need that.
+    #[doc(alias = "OSMutexPend")]
+    pub fn lock(&'static self) -> Result<MutexGuard<T>> {
+        self.lock_for(None)
     }
 
-    /// Check if mutex is owned
-    #[inline]
-    pub fn is_owned(&self) -> bool {
-        self.owner.is_some()
+    /// Locks the mutex, waiting for at most `ticks`. With 0, this is [`try_lock`].
+    ///
+    /// [`try_lock`]: Self::try_lock
+    pub fn lock_timeout(&'static self, ticks: Ticks) -> Result<MutexGuard<T>> {
+        self.lock_for(Some(ticks))
     }
 
-    /// Get owner's priority
-    pub fn owner_prio(&self) -> Option<OsPrio> {
-        self.owner.map(|ptr| unsafe { ptr.as_ref().prio })
+    /// Locks the mutex if it is free, or else returns [`Error::WouldBlock`].
+    pub fn try_lock(&'static self) -> Result<MutexGuard<T>> {
+        self.lock_for(Some(0))
+    }
+
+    fn lock_for(&'static self, timeout: Option<Ticks>) -> Result<MutexGuard<T>> {
+        self.raw.lock(timeout)?;
+        Ok(MutexGuard { mutex: self, _not_send: PhantomData })
+    }
+
+    /// Returns the task that has locked the mutex, if any. `main` is not a task.
+    pub fn owner(&self) -> Option<TaskHandle> {
+        self.raw.owner()
     }
 }
 
-impl Default for OsMutex {
-    fn default() -> Self {
-        Self::new()
+/// Gives access to the data of a [`Mutex`], and unlocks it when dropped.
+#[must_use = "the mutex is unlocked as soon as the guard is dropped"]
+pub struct MutexGuard<T: ?Sized + 'static> {
+    mutex: &'static Mutex<T>,
+    /// The task that locked the mutex has to unlock it.
+    _not_send: PhantomData<*const ()>,
+}
+
+// SAFETY: sharing the guard only shares `&T`.
+unsafe impl<T: ?Sized + Sync> Sync for MutexGuard<T> {}
+
+impl<T: ?Sized> Deref for MutexGuard<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        // SAFETY: the guard proves that this task owns the mutex.
+        unsafe { &*self.mutex.data.get() }
     }
 }
 
-// ============ Safe Wrapper ============
-
-use core::cell::UnsafeCell;
-pub struct Mutex {
-    inner: UnsafeCell<OsMutex>,
+impl<T: ?Sized> DerefMut for MutexGuard<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // SAFETY: as above, and there is only one guard at a time.
+        unsafe { &mut *self.mutex.data.get() }
+    }
 }
 
-unsafe impl Sync for Mutex {}
-unsafe impl Send for Mutex {}
+impl<T: ?Sized> Drop for MutexGuard<T> {
+    #[doc(alias = "OSMutexPost")]
+    fn drop(&mut self) {
+        self.mutex.raw.unlock();
+    }
+}
 
-impl Mutex {
-    pub const fn new() -> Self {
-        Mutex {
-            inner: UnsafeCell::new(OsMutex::new()),
+/// A [`Mutex`] that its owner can lock repeatedly.
+///
+/// Because there can be several guards at the same time, they only give shared access to the
+/// data. Use a [`Cell`](core::cell::Cell) or [`RefCell`](core::cell::RefCell) to modify it.
+pub struct ReentrantMutex<T: ?Sized> {
+    raw: RawMutex,
+    /// Number of guards. Only accessed by the owner.
+    depth: AtomicU8,
+    data: T,
+}
+
+// SAFETY: as for `Mutex`. All guards that exist at the same time belong to the same task.
+unsafe impl<T: ?Sized + Send> Sync for ReentrantMutex<T> {}
+
+impl<T> ReentrantMutex<T> {
+    /// Creates an unlocked mutex.
+    pub const fn new(value: T) -> Self {
+        ReentrantMutex { raw: RawMutex::new(), depth: AtomicU8::new(0), data: value }
+    }
+}
+
+impl<T: ?Sized> ReentrantMutex<T> {
+    /// Locks the mutex, waiting for as long as necessary.
+    ///
+    /// The number of guards is limited to 255; more fail with [`Error::Overflow`].
+    pub fn lock(&'static self) -> Result<ReentrantMutexGuard<T>> {
+        self.lock_for(None)
+    }
+
+    /// Locks the mutex, waiting for at most `ticks`. With 0, this is [`try_lock`].
+    ///
+    /// [`try_lock`]: Self::try_lock
+    pub fn lock_timeout(&'static self, ticks: Ticks) -> Result<ReentrantMutexGuard<T>> {
+        self.lock_for(Some(ticks))
+    }
+
+    /// Locks the mutex unless another task owns it, or else returns [`Error::WouldBlock`].
+    pub fn try_lock(&'static self) -> Result<ReentrantMutexGuard<T>> {
+        self.lock_for(Some(0))
+    }
+
+    fn lock_for(&'static self, timeout: Option<Ticks>) -> Result<ReentrantMutexGuard<T>> {
+        let depth = match self.raw.lock(timeout) {
+            Ok(()) => 1,
+            Err(Error::AlreadyOwned) => {
+                self.depth.load(Relaxed).checked_add(1).ok_or(Error::Overflow)?
+            }
+            Err(error) => return Err(error),
+        };
+        self.depth.store(depth, Relaxed);
+        Ok(ReentrantMutexGuard { mutex: self, _not_send: PhantomData })
+    }
+
+    /// Returns the task that has locked the mutex, if any. `main` is not a task.
+    pub fn owner(&self) -> Option<TaskHandle> {
+        self.raw.owner()
+    }
+}
+
+/// Gives shared access to the data of a [`ReentrantMutex`]. Dropping the last guard unlocks it.
+#[must_use = "the mutex may be unlocked as soon as the guard is dropped"]
+pub struct ReentrantMutexGuard<T: ?Sized + 'static> {
+    mutex: &'static ReentrantMutex<T>,
+    /// The task that locked the mutex has to unlock it.
+    _not_send: PhantomData<*const ()>,
+}
+
+// SAFETY: sharing the guard only shares `&T`.
+unsafe impl<T: ?Sized + Sync> Sync for ReentrantMutexGuard<T> {}
+
+impl<T: ?Sized> Deref for ReentrantMutexGuard<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.mutex.data
+    }
+}
+
+impl<T: ?Sized> Drop for ReentrantMutexGuard<T> {
+    fn drop(&mut self) {
+        let depth = self.mutex.depth.load(Relaxed) - 1;
+        self.mutex.depth.store(depth, Relaxed);
+        if depth == 0 {
+            self.mutex.raw.unlock();
         }
-    }
-
-    pub fn create(&self, name: &'static str) -> OsResult<()> {
-        unsafe { (*self.inner.get()).create(name) }
-    }
-
-    pub fn lock(&self, timeout: OsTick, opt: OsOpt) -> OsResult<()> {
-        unsafe { (*self.inner.get()).pend(timeout, opt) }
-    }
-
-    pub fn unlock(&self, opt: OsOpt) -> OsResult<()> {
-        unsafe { (*self.inner.get()).post(opt) }
-    }
-
-    #[inline]
-    pub fn is_owned(&self) -> bool {
-        unsafe { (*self.inner.get()).is_owned() }
-    }
-}
-
-impl Default for Mutex {
-    fn default() -> Self {
-        Self::new()
     }
 }

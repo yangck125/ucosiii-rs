@@ -1,0 +1,396 @@
+//! What can only be tested on a processor: startup, interrupts and the context switch.
+
+#![no_std]
+#![no_main]
+
+use core::{
+    arch::naked_asm,
+    array,
+    hint::black_box,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+};
+
+use cortex_m::Peripherals;
+use cortex_m_rt::entry;
+use cortex_m_semihosting::hprintln;
+use qemu_tests::{Irq, Random, enable_fpu, succeed, timer};
+use ucosiii::{
+    Error,
+    config::TICK_HZ,
+    sync::{Mutex, Semaphore},
+    task::{self, Task, TaskState},
+    time::{delay, now},
+};
+
+/// Unoptimised code takes about this many times longer, so the tests give it more time.
+const SLOWDOWN: u32 = if cfg!(debug_assertions) { 5 } else { 1 };
+
+/// Processor cycles per tick. One takes 40 ns, in which QEMU executes 40 instructions.
+const TICK_CYCLES: u32 = 150 * SLOWDOWN;
+
+/// For interrupts whose handlers call the kernel. More urgent than PendSV and SysTick.
+const IRQ_PRIORITY: u8 = 0x80;
+
+static MAIN: Task<1024> = Task::new();
+
+#[entry]
+fn main() -> ! {
+    let peripherals = Peripherals::take().unwrap();
+    calls_before_start();
+
+    let mut local = [0x600D_DA7A_u32; 32];
+    let local = &raw mut local;
+    // SAFETY: this function never returns, so its variables exist forever.
+    let lent: &'static mut [u32; 32] = unsafe { &mut *local };
+    MAIN.spawn("main", 10, move || run_tests(lent)).unwrap();
+    ucosiii::start(peripherals.SYST, TICK_CYCLES * TICK_HZ)
+}
+
+/// Everything that does not involve waiting works, but `main` is not a task.
+fn calls_before_start() {
+    static DATA: Mutex<u32> = Mutex::new(0);
+    static NEVER: Semaphore = Semaphore::new(0);
+
+    let mut guard = DATA.lock().unwrap();
+    *guard = 1;
+    assert_eq!((task::current(), DATA.owner()), (None, None));
+    assert_eq!(DATA.lock().err(), Some(Error::AlreadyOwned));
+    drop(guard);
+    assert_eq!(*DATA.lock().unwrap(), 1);
+    assert_eq!(delay(1), Err(Error::NotStarted));
+    assert_eq!(NEVER.wait(), Err(Error::NotStarted));
+}
+
+fn run_tests(lent: &'static mut [u32; 32]) {
+    macro_rules! run {
+        ($($test:ident)*) => { $(
+            hprintln!("test {}", stringify!($test));
+            $test();
+        )* };
+    }
+    run! {
+        time_passes_at_the_right_speed
+        interrupt_switches_to_woken_task
+        nested_interrupts_switch_after_the_last
+        critical_sections_nest
+        tasks_can_end_and_respawn
+        stack_usage_is_reported
+        registers_survive_preemption
+        nothing_gets_lost_under_load
+    }
+    // Interrupt handlers have been using the same stack all the time.
+    assert!(lent.iter().all(|&word| word == 0x600D_DA7A));
+    succeed()
+}
+
+fn time_passes_at_the_right_speed() {
+    /// Stays busy, because the clock of QEMU is wrong while the processor sleeps.
+    fn busy_wait(ticks: u32) -> u32 {
+        let start = now();
+        while now() - start < ticks {}
+        timer::now()
+    }
+
+    timer::start();
+    let start = busy_wait(1);
+    let elapsed = busy_wait(1000) - start;
+    // If the period was wrong by a single cycle, this would be off by 1000.
+    assert!(elapsed.abs_diff(1000 * TICK_CYCLES) < 100, "{elapsed}");
+
+    let start = now();
+    delay(1000).unwrap();
+    assert_eq!(now() - start, 1000);
+}
+
+fn interrupt_switches_to_woken_task() {
+    static WAKE: Semaphore = Semaphore::new(0);
+    static URGENT: Task<256> = Task::new();
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+
+    let urgent = URGENT
+        .spawn("urgent", 5, || {
+            loop {
+                WAKE.wait().unwrap();
+                WOKEN.fetch_add(1, Relaxed);
+            }
+        })
+        .unwrap();
+    Irq::A.enable(IRQ_PRIORITY, || {
+        assert_eq!(WAKE.wait(), Err(Error::InIsr));
+        let before = WOKEN.load(Relaxed);
+        WAKE.signal().unwrap();
+        assert_eq!(WOKEN.load(Relaxed), before);
+    });
+    for i in 1..=10 {
+        Irq::A.trigger();
+        // No tick has to pass before the task runs.
+        assert_eq!(WOKEN.load(Relaxed), i);
+    }
+    urgent.delete().unwrap();
+}
+
+fn nested_interrupts_switch_after_the_last() {
+    static WAKE: Semaphore = Semaphore::new(0);
+    static URGENT: Task<256> = Task::new();
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+
+    URGENT
+        .spawn("urgent", 5, || {
+            WAKE.wait().unwrap();
+            WOKEN.store(true, Relaxed);
+        })
+        .unwrap();
+    Irq::A.enable(IRQ_PRIORITY, || {
+        Irq::B.trigger();
+        // B has returned, but this handler is still active.
+        assert_eq!(WAKE.count(), 0);
+        assert!(!WOKEN.load(Relaxed));
+    });
+    Irq::B.enable(IRQ_PRIORITY - 0x10, || WAKE.signal().unwrap());
+    Irq::A.trigger();
+    assert!(WOKEN.load(Relaxed));
+}
+
+fn critical_sections_nest() {
+    static WAKE: Semaphore = Semaphore::new(0);
+    static URGENT: Task<256> = Task::new();
+    static WOKEN: AtomicBool = AtomicBool::new(false);
+
+    URGENT
+        .spawn("urgent", 5, || {
+            WAKE.wait().unwrap();
+            WOKEN.store(true, Relaxed);
+        })
+        .unwrap();
+    critical_section::with(|_| {
+        WAKE.signal().unwrap();
+        assert!(cortex_m::register::primask::read().is_inactive());
+        assert!(!WOKEN.load(Relaxed));
+        assert_eq!(WAKE.wait(), Err(Error::InCriticalSection));
+        assert_eq!(delay(1), Err(Error::InCriticalSection));
+        assert_eq!(task::current().unwrap().suspend(), Err(Error::InCriticalSection));
+        assert_eq!(task::yield_now(), Err(Error::InCriticalSection));
+    });
+    assert!(WOKEN.load(Relaxed));
+}
+
+fn tasks_can_end_and_respawn() {
+    static TASK: Task<512> = Task::new();
+    static SUM: AtomicU32 = AtomicU32::new(0);
+
+    #[repr(align(32))]
+    struct Aligned([u32; 11]);
+
+    for i in 0..100 {
+        let data = Aligned(array::from_fn(|n| i + n as u32));
+        let task = TASK
+            .spawn("sums up", if i % 2 == 0 { 5 } else { 15 }, move || {
+                let data = data;
+                assert!((&raw const data).is_aligned());
+                delay(1).unwrap();
+                SUM.fetch_add(data.0.iter().sum(), Relaxed);
+            })
+            .unwrap();
+        while task.state() != TaskState::Dormant {
+            delay(1).unwrap();
+        }
+    }
+    assert_eq!(SUM.load(Relaxed), (0..100).map(|i| 11 * i + 55).sum());
+}
+
+fn stack_usage_is_reported() {
+    static TASK: Task<1024> = Task::new();
+    static CONTINUE: Semaphore = Semaphore::new(0);
+
+    #[inline(never)]
+    fn use_600_words() {
+        black_box(&mut [1u32; 600]);
+    }
+
+    let task = TASK
+        .spawn("uses stack", 5, || {
+            CONTINUE.wait().unwrap();
+            use_600_words();
+            CONTINUE.wait().unwrap();
+        })
+        .unwrap();
+    let used = || 1024 - task.stack_unused();
+    assert!((17..300).contains(&used()), "{}", used());
+    CONTINUE.signal().unwrap();
+    assert!((600..900).contains(&used()), "{}", used());
+    CONTINUE.signal().unwrap();
+}
+
+/// Loads r2 to r12 and lr with values derived from `seed`, counts down `loops`, and returns
+/// whether the registers still have these values.
+#[unsafe(naked)]
+extern "C" fn core_registers_survive(seed: u32, loops: u32) -> bool {
+    naked_asm!(
+        "push   {{r4-r11, lr}}",
+        ".irp   n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14",
+        "add    r\\n, r0, #\\n",
+        ".endr",
+        // The flags have to survive as well, or else this ends early or never.
+        "1:",
+        "subs   r1, #1",
+        "bne    1b",
+        ".irp   n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14",
+        "sub    r\\n, r\\n, #\\n",
+        "cmp    r\\n, r0",
+        "bne    2f",
+        ".endr",
+        "movs   r0, #1",
+        "pop    {{r4-r11, pc}}",
+        "2:",
+        "movs   r0, #0",
+        "pop    {{r4-r11, pc}}",
+    )
+}
+
+/// The same for s0 to s31.
+#[unsafe(naked)]
+extern "C" fn float_registers_survive(seed: u32, loops: u32) -> bool {
+    naked_asm!(
+        ".fpu   fpv4-sp-d16",
+        "vpush  {{s16-s31}}",
+        ".irp   n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "add    r2, r0, #\\n",
+        "vmov   s\\n, r2",
+        ".endr",
+        "1:",
+        "subs   r1, #1",
+        "bne    1b",
+        ".irp   n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+        "vmov   r2, s\\n",
+        "sub    r2, r2, #\\n",
+        "cmp    r2, r0",
+        "bne    2f",
+        ".endr",
+        "movs   r0, #1",
+        "b      3f",
+        "2:",
+        "movs   r0, #0",
+        "3:",
+        "vpop   {{s16-s31}}",
+        "bx     lr",
+    )
+}
+
+fn registers_survive_preemption() {
+    static TASKS: [Task<256>; 4] = [const { Task::new() }; 4];
+    static ROUNDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+    static HAS_FPU: AtomicBool = AtomicBool::new(false);
+    static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
+
+    HAS_FPU.store(enable_fpu(), Relaxed);
+    hprintln!("  FPU: {}", HAS_FPU.load(Relaxed));
+
+    // Two tasks that use the FPU, if there is one, and two that do not. Every tick switches to
+    // the next one.
+    let tasks = array::from_fn::<_, 4, _>(|i| {
+        let task = TASKS[i]
+            .spawn("registers", 20, move || {
+                let use_fpu = i % 2 == 0 && HAS_FPU.load(Relaxed);
+                let survive =
+                    if use_fpu { float_registers_survive } else { core_registers_survive };
+                loop {
+                    let seed = ROUNDS[i].load(Relaxed) * 1000 + i as u32 * 100;
+                    assert!(survive(seed, 2000));
+                    ROUNDS[i].fetch_add(1, Relaxed);
+                }
+            })
+            .unwrap();
+        task.set_time_slice(1);
+        task
+    });
+    // The interrupt handler overwrites the registers as well.
+    Irq::Timer.enable(IRQ_PRIORITY, || {
+        let n = INTERRUPTS.fetch_add(1, Relaxed);
+        if HAS_FPU.load(Relaxed) {
+            assert!(float_registers_survive(n << 8, 1));
+        }
+        timer::interrupt_after(20 + n % 101);
+    });
+    timer::interrupt_after(20);
+    delay(1000).unwrap();
+    Irq::Timer.disable();
+
+    let interrupts = INTERRUPTS.load(Relaxed);
+    assert!(interrupts > 1000, "{interrupts}");
+    for (task, rounds) in tasks.iter().zip(&ROUNDS) {
+        task.delete().unwrap();
+        let rounds = rounds.load(Relaxed);
+        assert!(rounds > 100, "{rounds}");
+    }
+}
+
+/// Interrupts at irregular intervals signal semaphores, while the tasks that wait for these also
+/// compete for a mutex and get suspended now and then. In the end, the numbers must add up.
+fn nothing_gets_lost_under_load() {
+    /// Average time between interrupts.
+    const PERIOD: u32 = 100 * SLOWDOWN;
+    const TASKS: usize = 4;
+    static ITEMS: [Semaphore; TASKS] = [const { Semaphore::new(0) }; TASKS];
+    static PRODUCED: [AtomicU32; TASKS] = [const { AtomicU32::new(0) }; TASKS];
+    static CONSUMED: Mutex<[u32; TASKS]> = Mutex::new([0; TASKS]);
+    static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+    static CONSUMERS: [Task<256>; TASKS] = [const { Task::new() }; TASKS];
+
+    let consumers = array::from_fn::<_, TASKS, _>(|i| {
+        CONSUMERS[i]
+            .spawn("consumer", [12, 14, 14, 16][i], move || {
+                let mut random = Random(i as u32 + 1);
+                loop {
+                    match ITEMS[i].wait_timeout(1 + random.below(3)) {
+                        Ok(()) => {
+                            let mut consumed = CONSUMED.lock().unwrap();
+                            let before = consumed[i];
+                            // Enough to be interrupted while working with the data.
+                            for _ in 0..random.below(200) {
+                                black_box(&mut consumed);
+                            }
+                            consumed[i] = before + 1;
+                        }
+                        Err(Error::Timeout) => {
+                            TIMEOUTS.fetch_add(1, Relaxed);
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+            })
+            .unwrap()
+    });
+
+    Irq::Timer.enable(IRQ_PRIORITY, || {
+        static RANDOM: AtomicU32 = AtomicU32::new(1);
+        let mut random = Random(RANDOM.load(Relaxed));
+        let i = random.below(TASKS as u32) as usize;
+        ITEMS[i].signal().unwrap();
+        PRODUCED[i].fetch_add(1, Relaxed);
+        timer::interrupt_after(PERIOD / 2 + random.below(PERIOD));
+        RANDOM.store(random.0, Relaxed);
+    });
+    timer::interrupt_after(20);
+    let mut random = Random(99);
+    for _ in 0..3000 {
+        let consumer = consumers[random.below(TASKS as u32) as usize];
+        consumer.suspend().unwrap();
+        delay(random.below(3)).unwrap();
+        consumer.resume().unwrap();
+        delay(random.below(3)).unwrap();
+    }
+    Irq::Timer.disable();
+    while ITEMS.iter().any(|items| items.count() > 0) {
+        delay(1).unwrap();
+    }
+    delay(100).unwrap();
+
+    let produced = PRODUCED.each_ref().map(|n| n.load(Relaxed));
+    let timeouts = TIMEOUTS.load(Relaxed);
+    hprintln!("  signals: {:?}, timeouts: {}", produced, timeouts);
+    assert_eq!(*CONSUMED.lock().unwrap(), produced);
+    assert!(produced.iter().all(|&n| n > 100) && timeouts > 100);
+    for consumer in consumers {
+        consumer.delete().unwrap();
+    }
+}

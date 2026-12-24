@@ -1,47 +1,30 @@
-//! Port layer - CPU-specific implementations
+//! What the kernel needs from the processor.
 //!
-//! This module provides the hardware abstraction layer for context switching
-//! and other CPU-specific operations.
+//! A port provides
+//!
+//! - [`mask`] and [`unmask`] with the type [`Mask`], to keep interrupt handlers out;
+//! - [`in_isr`], whether an interrupt handler is active;
+//! - [`pend_switch`], which requests a switch to `SWITCH.next` that takes place as soon as no
+//!   interrupt handler is active and interrupts are not masked, and [`barrier`], which returns
+//!   after that has happened;
+//! - [`init_context`] and [`GUARD_WORDS`], to set up the stack of a new task.
 
-#[cfg(target_arch = "arm")]
-pub mod cortex_m4;
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+mod armv7m;
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "systick"))]
+pub use armv7m::start;
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use armv7m::start_without_tick;
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub(crate) use armv7m::*;
 
-#[cfg(target_arch = "arm")]
-pub use cortex_m4::*;
+#[cfg(not(target_os = "none"))]
+pub mod sim;
+#[cfg(not(target_os = "none"))]
+pub(crate) use sim::*;
 
-// Stub implementations for non-ARM targets (for testing)
-#[cfg(not(target_arch = "arm"))]
-pub mod stub {
-    use crate::task::OsTaskFn;
-    use crate::types::{OsOpt, OsStkElement};
+#[cfg(all(target_os = "none", not(all(target_arch = "arm", target_has_atomic = "32"))))]
+compile_error!("ucosiii-rs supports Cortex-M3, M4 and M7, and hosts with an operating system");
 
-    pub unsafe fn os_start_high_rdy() {
-        panic!("os_start_high_rdy not available on this platform");
-    }
-
-    pub fn os_ctx_sw() {
-        // No-op for testing
-    }
-
-    pub fn os_int_ctx_sw() {
-        // No-op for testing
-    }
-
-    pub unsafe fn os_task_stk_init(
-        _task_fn: OsTaskFn,
-        _arg: *mut (),
-        stk_base: *mut OsStkElement,
-        stk_size: usize,
-        _opt: OsOpt,
-    ) -> *mut OsStkElement {
-        // Return top of stack for testing
-        unsafe { stk_base.add(stk_size - 1) }
-    }
-
-    pub fn os_cpu_systick_init(_freq: u32) {
-        // No-op for testing
-    }
-}
-
-#[cfg(not(target_arch = "arm"))]
-pub use stub::*;
+/// Runs a task given the address of its entry closure.
+type Entry = unsafe extern "C-unwind" fn(*mut ()) -> !;

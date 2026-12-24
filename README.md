@@ -4,114 +4,198 @@
 [![Platform](https://img.shields.io/badge/platform-ARM%20Cortex--M-orange.svg)](https://developer.arm.com/Processors)
 [![Rust](https://img.shields.io/badge/rust-no__std-red.svg)](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute)
 
-> A safe, embedded Rust implementation of the μC/OS-III real-time operating system
+A preemptive real-time kernel for Cortex-M microcontrollers, written in Rust and modelled on
+[μC/OS-III](https://github.com/weston-embedded/uC-OS3).
 
-A real-time operating system (RTOS) kernel written in Rust, inspired by [μC/OS-III](https://github.com/weston-embedded/uC-OS3). Designed for ARM Cortex-M embedded systems with a focus on **memory safety** and **zero-cost abstractions**.
+- **Scheduling**: 64 priorities (up to 256), and time slicing among tasks of the same priority.
+- **Semaphores and mutexes** with timeouts. A mutex owns the data that it protects. Priority
+  inheritance works across several mutexes and through chains of waiting tasks.
+- **Interrupt handlers** call the kernel like tasks do. A task that they wake runs as soon as they
+  return. If required, urgent interrupts can be exempted from being masked by the kernel.
+- **Safe**: applications need no `unsafe`, and no heap. Stack overflows are detected.
+- **Testable**: on a PC, the kernel runs in a deterministic simulation, so `cargo test` can cover
+  your tasks and not only the functions they are made of.
 
-## ✨ Features
+## Example
 
-- **Priority-based Preemptive Scheduling** - Up to 64 priority levels with O(1) task selection
-- **Synchronization Primitives** - Semaphores and mutexes (with priority inheritance)
-- **Time Management** - Tick-based delays with tick wheel optimization
-- **Memory Safety** - Leverages Rust's ownership model to prevent common RTOS bugs
-- **Zero-cost Abstractions** - No runtime overhead compared to C implementation
-- **`defmt` Logging** - Efficient embedded logging via RTT
+```rust
+#![no_std]
+#![no_main]
 
-## 📋 Requirements
+use cortex_m_rt::entry;
+use panic_halt as _;
+use ucosiii::{
+    sync::{Mutex, Semaphore},
+    task::Task,
+    time::{delay, ms},
+};
 
-> [!NOTE]
-> Currently only **ARM Cortex-M** architecture is supported. RISC-V and other architectures may be added in future versions.
+// The number is the size of the stack in 32-bit words.
+static PRODUCER: Task<256> = Task::new();
+static CONSUMER: Task<256> = Task::new();
 
-### Hardware
+static ITEMS: Semaphore = Semaphore::new(0);
+static TOTAL: Mutex<u32> = Mutex::new(0);
 
-| Board                  | MCU           | Status        |
-| ---------------------- | ------------- | ------------- |
-| STM32F401 Nucleo       | ARM Cortex-M4 | ✅ Tested      |
-| Other Cortex-M4 boards | ARM Cortex-M4 | 🔧 Should work |
-| Cortex-M3/M0+          | ARM Cortex-M  | ⚠️ Untested    |
+fn producer() -> ucosiii::Result<()> {
+    loop {
+        ITEMS.signal()?;
+        delay(ms(200))?;
+    }
+}
 
-- Debug probe: ST-Link (built-in on Nucleo boards) or J-Link
+fn consumer() -> ucosiii::Result<()> {
+    loop {
+        ITEMS.wait()?;
+        *TOTAL.lock()? += 1;
+    }
+}
 
-### Software
+#[entry]
+fn main() -> ! {
+    let peripherals = cortex_m::Peripherals::take().unwrap();
 
-- [probe-rs](https://probe.rs/) for flashing and debugging
-- Target: `thumbv7em-none-eabi` (Cortex-M4/M7) or `thumbv7m-none-eabi` (Cortex-M3)
+    // Priority 0 is the most urgent.
+    PRODUCER.spawn("producer", 15, producer).unwrap();
+    CONSUMER.spawn("consumer", 10, consumer).unwrap();
+
+    // The second argument is the frequency of the processor clock.
+    ucosiii::start(peripherals.SYST, 16_000_000)
+}
+```
+
+```toml
+[dependencies]
+ucosiii-rs = { git = "https://github.com/yangck125/ucosiii-rs" }
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+panic-halt = "1"
+
+# Without any optimisation, tasks need several times as much stack.
+[profile.dev]
+opt-level = 1
+```
+
+[`examples/stm32f401`](examples/stm32f401) is a complete project for the Nucleo-F401RE, which you
+can copy and adapt. With [probe-rs](https://probe.rs) installed and the board connected:
 
 ```bash
-# Install ARM target
-rustup target add thumbv7em-none-eabi
-
-# Install probe-rs
-cargo install probe-rs
+cd examples/stm32f401
+cargo run --release --bin blink                # two tasks
+cargo run --release --bin producer_consumer    # a semaphore
+cargo run --release --bin priority_inversion   # a mutex with priority inheritance
 ```
 
-## 🚀 Quick Start
+If you know μC/OS-III, search the documentation (`cargo doc --open --target thumbv7em-none-eabihf`)
+for the names you are used to: `OSSemPend` leads to `Semaphore::wait`, for example.
 
-> [!TIP]
-> Default target is **STM32F401**. For other chips, modify `.cargo/config.toml` (runner chip) and `Cargo.toml` (stm32-metapac feature).
+## What to know
 
-### Blink
+- **Stack size.** A task that only waits needs about 30 words, or 64 if it uses the FPU, but about
+  180 if the kernel is compiled without optimisation. `TaskHandle::stack_unused` tells how much of
+  its stack a task has never used.
+- **Stack overflow** is noticed at the next context switch, and causes a panic which names the task.
+  Until then, the task may already have overwritten other data.
+- **Sleep.** When no task is ready, the processor waits for an interrupt with `wfi`. If this makes
+  your debugger lose the connection to an STM32, set `DBG_SLEEP` in `DBGMCU_CR`; probe-rs does so by
+  itself.
+- **Exceptions.** The kernel defines the handlers of `PendSV` and `SysTick`. To use another timer for
+  the ticks, disable the default feature `systick`, start the kernel with `start_without_tick`, and
+  call `time::tick` from the interrupt handler of that timer.
+- **Interrupts are masked** while the kernel updates its data. How long that takes depends on the
+  number of tasks that are sleeping, or waiting for the same object, as these are in sorted lists.
+
+The [changelog](CHANGELOG.md) describes what has changed since version 0.1, and how to migrate.
+
+## Configuration
+
+Settings are environment variables at compile time, so an application can have its own without
+modifying the kernel. Put them into its `.cargo/config.toml`:
+
+```toml
+[env]
+UCOSIII_TICK_HZ = "100"
+```
+
+| Variable | Default | |
+|---|---|---|
+| `UCOSIII_TICK_HZ` | 1000 | Ticks per second |
+| `UCOSIII_PRIORITY_LEVELS` | 64 | Number of priorities, up to 256 |
+| `UCOSIII_TIME_SLICE` | 10 | Ticks until another task of the same priority gets its turn; 0 for never |
+| `UCOSIII_IRQ_CEILING` | 0 | If not 0, interrupts more urgent than this are never masked, but must not call the kernel; see `config::IRQ_CEILING` |
+
+| Feature | Default | |
+|---|---|---|
+| `systick` | yes | Use SysTick for the ticks |
+| `defmt` | no | Implement `defmt::Format` for errors and task states |
+
+## Supported processors
+
+| | Tested in QEMU | Tested on hardware |
+|---|---|---|
+| Cortex-M3 | yes | no |
+| Cortex-M4, with and without use of the FPU | yes | version 0.1 only, on a Nucleo-F401RE |
+| Cortex-M7 | yes | no |
+
+Cortex-M0, M23 and M33 are not supported.
+
+## Testing
+
+Tests of an application can use the same simulation as those of the kernel, see `ucosiii::sim`. Time
+only passes when all tasks are waiting, so this finishes at once, and always with the same result:
+
+```rust
+use ucosiii::{sim, sync::Semaphore, time};
+
+static NEVER: Semaphore = Semaphore::new(0);
+
+#[test]
+fn times_out() {
+    sim::run(10, || {
+        assert_eq!(NEVER.wait_timeout(500), Err(ucosiii::Error::Timeout));
+        assert_eq!(time::now(), 500);
+    });
+}
+```
+
+To test the kernel itself:
 
 ```bash
-cargo run --release --example blink --features pac
+cargo test                    # in the simulation, including random operations with random interrupts
+cd qemu && cargo test         # on emulated processors, requires qemu-system-arm
+cd qemu && cargo bench        # count instructions, and measure use of the stack
+tools/check.sh                # all of it in all configurations, and formatting, lints and documentation
 ```
 
-### Producer-Consumer (Semaphores)
+`tools/install-toolchain.sh` installs the required Rust toolchain into the directory `.toolchain`,
+without touching the one you have. `source tools/env.sh` makes the current shell use it.
 
-Demonstrates semaphore-based synchronization:
-
-```bash
-cargo run --release --example producer_consumer --features pac
-```
-
-### Priority Inversion (Mutex)
-
-Shows mutex priority inheritance preventing unbounded priority inversion:
-
-```bash
-cargo run --release --example priority_inversion --features pac
-```
-
-## 📦 Project Structure
+## Structure
 
 ```
-ucosiii-rs/
-├── src/
-│   ├── lib.rs              # Library entry point
-│   ├── core/               # Kernel core
-│   │   ├── kernel.rs       # os_init, os_start
-│   │   ├── task/           # Task management
-│   │   ├── sched/          # Priority-based scheduler
-│   │   ├── time/           # Time management
-│   │   ├── prio.rs         # Priority bitmap operations
-│   │   ├── critical.rs     # Critical section handling
-│   │   ├── config.rs       # Kernel configuration
-│   │   ├── types.rs        # Common type definitions
-│   │   └── error.rs        # Error types
-│   ├── sync/               # Synchronization primitives
-│   │   ├── sem.rs          # Semaphores
-│   │   └── mutex.rs        # Mutexes
-│   ├── port/               # Hardware abstraction layer
-│   │   └── arm_cm4/        # ARM Cortex-M4 port
-│   └── log.rs              # defmt logging macros
-├── examples/
-│   ├── blink.rs            # Single task LED blink
-│   ├── producer_consumer.rs # Semaphore synchronization demo
-│   └── priority_inversion.rs # Mutex priority inheritance demo
-├── Cargo.toml
-└── README.md
+src/
+├── kernel.rs        the scheduler, and every change of the state of a task
+├── ready.rs         the queue of ready tasks
+├── list.rs          the linked list that all queues are made of
+├── tcb.rs           the task control block
+├── critical.rs      the kernel lock, and the cells that it protects
+├── task.rs, sync/, time.rs, sched.rs, config.rs, error.rs     the API
+└── port/            what depends on the processor: armv7m.rs, and sim.rs for the simulation
+tests/               tests in the simulation
+qemu/                tests and benchmarks on emulated processors
+examples/stm32f401/  examples for the Nucleo-F401RE
+tools/               scripts for development
 ```
 
-## 🤝 Contributing
+## Contributing
 
 Contributions are welcome! Please feel free to submit issues and pull requests.
 
-## 📄 License
+## License
 
 This project is licensed under the Apache-2.0 License - see the [LICENSE](LICENSE) file for details.
 
-## 🙏 Acknowledgments
+## Acknowledgments
 
 - [Micriμm μC/OS-III](https://github.com/weston-embedded/uC-OS3) - Original C implementation
-- [Embassy](https://embassy.dev/) - Inspiration for Rust embedded async patterns
 - [cortex-m](https://github.com/rust-embedded/cortex-m) - Low-level ARM Cortex-M support

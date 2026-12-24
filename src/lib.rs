@@ -1,70 +1,81 @@
-//! μC/OS-III RTOS implementation in Rust
+//! A preemptive real-time kernel for Cortex-M microcontrollers, modelled on μC/OS-III.
 //!
-//! A real-time operating system kernel providing:
-//! - Priority-based preemptive scheduling
-//! - Synchronization primitives (semaphores, mutexes)
-//! - Time management with tick-based delays
-//! - Context switching for ARM Cortex-M
+//! - [`task`]: tasks with fixed priorities, of which the most urgent one that is ready runs.
+//!   Tasks of the same priority take turns.
+//! - [`sync`]: semaphores, and mutexes with priority inheritance.
+//! - [`time`]: delays, and conversion of times to ticks.
+//! - [`sched`]: the scheduler lock.
+//! - [`config`]: settings that can be overridden at build time.
+//!
+//! Tasks and kernel objects are `static`, so the kernel does not need a heap. Interrupt handlers
+//! call the kernel like tasks do, without having to announce themselves first; calls that may
+//! wait return an error there.
+//!
+//! ```no_run
+//! use ucosiii::{sync::Semaphore, task::Task, time::{delay, ms}};
+//!
+//! static BUTTON_TASK: Task<256> = Task::new();
+//! static BUTTON_PRESSED: Semaphore = Semaphore::new(0);
+//!
+//! /// To be called from the interrupt handler.
+//! fn on_button_interrupt() {
+//!     // The task runs as soon as the handler returns, unless a more urgent one is busy.
+//!     let _ = BUTTON_PRESSED.signal();
+//! }
+//!
+//! fn button_task() -> ucosiii::Result<()> {
+//!     loop {
+//!         BUTTON_PRESSED.wait()?;
+//!         // react to it, but not more often than this
+//!         delay(ms(50))?;
+//!     }
+//! }
+//!
+//! # fn start_kernel() {}
+//! fn main() {
+//!     BUTTON_TASK.spawn("button", 5, button_task).unwrap();
+//!     // On a microcontroller: ucosiii::start(peripherals.SYST, CORE_CLOCK_HZ)
+//!     # start_kernel()
+//! }
+//! ```
+//!
+//! # Running without a microcontroller
+//!
+#![cfg_attr(
+    not(target_os = "none"),
+    doc = "On systems other than microcontrollers, the kernel runs in a simulation, see [`sim`]."
+)]
+#![cfg_attr(
+    target_os = "none",
+    doc = "On systems other than microcontrollers, the kernel runs in a simulation (module `sim`)."
+)]
+//! It allows testing an application, or at least the part that does not depend on hardware, with
+//! `cargo test`.
 
 #![no_std]
-#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
 
-// ============ Critical Section ============
+#[cfg(not(target_os = "none"))]
+extern crate std;
 
-#[cfg(target_arch = "arm")]
-mod cs_impl {
-    use cortex_m::interrupt;
-    use cortex_m::register::primask;
-    use critical_section::{set_impl, Impl, RawRestoreState};
-
-    struct SingleCoreCriticalSection;
-    set_impl!(SingleCoreCriticalSection);
-
-    unsafe impl Impl for SingleCoreCriticalSection {
-        unsafe fn acquire() -> RawRestoreState {
-            let was_active = primask::read().is_active();
-            interrupt::disable();
-            was_active
-        }
-
-        unsafe fn release(was_active: RawRestoreState) {
-            if was_active {
-                unsafe { interrupt::enable() }
-            }
-        }
-    }
-}
-
-// ============ Modules ============
-
-pub mod log;
-mod lang_items;
-
-pub mod core;
+pub mod config;
+mod critical;
+mod error;
+mod kernel;
+mod list;
+mod port;
+mod ready;
+pub mod sched;
 pub mod sync;
-pub mod port;
+pub mod task;
+mod tcb;
+pub mod time;
 
-// ============ Re-exports ============
-
-pub use core::config;
-pub use core::config::*;
-pub use core::critical;
-pub use core::error;
-pub use core::error::OsError;
-pub use core::kernel;
-pub use core::kernel::{os_init, os_start};
-pub use core::prio;
-pub use core::types;
-pub use core::types::*;
-pub use core::task;
-pub use core::task::os_task_create;
-pub use core::sched;
-pub use core::time;
-
-#[cfg(feature = "sem")]
-pub use sync::sem;
-#[cfg(feature = "mutex")]
-pub use sync::mutex;
-
-#[cfg(feature = "pac")]
-pub use stm32_metapac as pac;
+pub use error::{Error, Result};
+#[cfg(not(target_os = "none"))]
+pub use port::sim;
+#[cfg(all(target_arch = "arm", target_os = "none", feature = "systick"))]
+pub use port::start;
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use port::start_without_tick;
