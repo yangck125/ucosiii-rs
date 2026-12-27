@@ -1,5 +1,6 @@
 # ucosiii-rs
 
+[![CI](https://github.com/yangck125/ucosiii-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yangck125/ucosiii-rs/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-ARM%20Cortex--M-orange.svg)](https://developer.arm.com/Processors)
 [![Rust](https://img.shields.io/badge/rust-no__std-red.svg)](https://doc.rust-lang.org/reference/names/preludes.html#the-no_std-attribute)
@@ -175,6 +176,9 @@ tools/check.sh                # all of it in all configurations, and formatting,
 
 `tools/install-toolchain.sh` installs the required Rust toolchain into the directory `.toolchain`,
 without touching the one you have. `source tools/env.sh` makes the current shell use it.
+
+GitHub Actions runs all checks for every push and pull request, and also looks for undefined
+behaviour with [Miri](https://github.com/rust-lang/miri).
 
 ## Structure
 

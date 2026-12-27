@@ -53,8 +53,7 @@ step in_dir qemu cargo bench
 step in_dir examples/stm32f401 cargo build --release
 
 if [ "${1-}" = --miri ]; then
-    export STRESS_SEEDS=0..2 MIRIFLAGS=-Zmiri-env-forward=STRESS_SEEDS
-    step cargo +nightly miri test --tests
+    step tools/miri.sh
 fi
 
 echo

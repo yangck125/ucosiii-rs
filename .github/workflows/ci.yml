@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The same checks as on a development machine.
+  check:
+    # The version of QEMU, and thereby the behaviour of the emulated processors, depends on this.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends qemu-system-arm
+      - name: Install Rust
+        run: tools/install-toolchain.sh
+      - name: Run all checks
+        run: tools/check.sh
+        env:
+          # More random operations than the default.
+          STRESS_SEEDS: 0..300
+      - name: Check that the lock files were up to date
+        run: git diff --exit-code
+
+  # Looks for undefined behaviour.
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: tools/install-toolchain.sh --miri
+      - name: Run the tests in Miri
+        run: tools/miri.sh
+
+  # The oldest version of Rust that is supposed to work.
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build with the version given in Cargo.toml
+        run: |
+          version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$version" --profile minimal --target thumbv7em-none-eabi
+          cargo "+$version" build --all-features
+          cargo "+$version" build --all-features --target thumbv7em-none-eabi
