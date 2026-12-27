@@ -8,9 +8,11 @@ use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
 use qemu_tests::succeed;
 use ucosiii::{
-    sync::{Mutex, Semaphore},
+    pool::Pool,
+    sync::{EventFlags, Mutex, Queue, Semaphore, Until},
     task::Task,
     time::delay,
+    timer::{self, Timer},
 };
 
 const WORDS: usize = 512;
@@ -18,6 +20,10 @@ const WORDS: usize = 512;
 static BENCH: Task<1024> = Task::new();
 static NEVER: Semaphore = Semaphore::new(0);
 static MUTEX: Mutex<u32> = Mutex::new(0);
+static EMPTY: Queue<u32, 1> = Queue::new();
+static FLAGS: EventFlags = EventFlags::new(0);
+static POOL: Pool<u32, 1> = Pool::new([0]);
+static TIMER: Timer = Timer::new(|| {});
 
 fn measure<R: 'static>(name: &'static str, entry: fn() -> R) {
     static TASK: Task<WORDS> = Task::new();
@@ -32,6 +38,13 @@ fn bench() {
     measure("delay", || delay(1));
     measure("semaphore wait_timeout", || NEVER.wait_timeout(1));
     measure("mutex lock + unlock", || MUTEX.lock().map(drop));
+    measure("queue recv_timeout", || EMPTY.recv_timeout(1));
+    measure("flags wait_timeout", || FLAGS.wait_timeout(Until::any(1), 1));
+    let _taken = POOL.get();
+    measure("pool get_timeout", || POOL.get_timeout(1).map(drop));
+    TIMER.start_periodic(1, 1);
+    // Does not finish, so this has to be the last one.
+    measure("timer::run", timer::run);
     succeed()
 }
 

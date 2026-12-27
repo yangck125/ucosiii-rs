@@ -17,9 +17,11 @@ use qemu_tests::{Irq, Random, enable_fpu, succeed, timer};
 use ucosiii::{
     Error,
     config::TICK_HZ,
-    sync::{Mutex, Semaphore},
+    pool::{Pool, Pooled},
+    sync::{EventFlags, Mutex, Queue, Semaphore, Until},
     task::{self, Task, TaskState},
     time::{delay, now},
+    timer::Timer,
 };
 
 /// Unoptimised code takes about this many times longer, so the tests give it more time.
@@ -77,6 +79,8 @@ fn run_tests(lent: &'static mut [u32; 32]) {
         stack_usage_is_reported
         registers_survive_preemption
         nothing_gets_lost_under_load
+        data_is_handed_over
+        timers_are_on_time
     }
     // Interrupt handlers have been using the same stack all the time.
     assert!(lent.iter().all(|&word| word == 0x600D_DA7A));
@@ -393,4 +397,151 @@ fn nothing_gets_lost_under_load() {
     for consumer in consumers {
         consumer.delete().unwrap();
     }
+}
+
+/// The kernel moves data from the stack of one task to that of another. Neither the compiler nor
+/// interrupts at irregular intervals may get in its way.
+fn data_is_handed_over() {
+    /// Average time between interrupts.
+    const PERIOD: u32 = 100 * SLOWDOWN;
+    type Packet = [u32; 8];
+    static POOL: Pool<Packet, 3> = Pool::new([[0; 8]; 3]);
+    static PACKETS: Queue<Pooled<Packet>, 2> = Queue::new();
+    static NUMBERS: Queue<u32, 1> = Queue::new();
+    static FLAGS: EventFlags = EventFlags::new(0);
+    static TASKS: [Task<256>; 4] = [const { Task::new() }; 4];
+    static SENT: AtomicU32 = AtomicU32::new(0);
+    static RECEIVED: AtomicU32 = AtomicU32::new(0);
+    static BORROWED: AtomicU32 = AtomicU32::new(0);
+    static COMPLETE: AtomicU32 = AtomicU32::new(0);
+    static COMPLETE_SEEN: AtomicU32 = AtomicU32::new(0);
+
+    fn assert_filled_with(packet: &Packet, value: u32) {
+        assert!(packet.iter().all(|&word| word == value), "{packet:?} instead of {value}");
+    }
+
+    /// Passes a number on in a packet from the pool, which arrives as a message of its own.
+    fn forward() {
+        for i in 0.. {
+            let packet = PACKETS.recv().unwrap();
+            assert_filled_with(&packet, i);
+            drop(packet);
+            NUMBERS.send(i).unwrap();
+        }
+    }
+
+    /// Is sometimes faster than the numbers arrive, and sometimes slower.
+    fn receive() {
+        let mut random = Random(5);
+        for i in 0.. {
+            assert_eq!(NUMBERS.recv(), Ok(i));
+            RECEIVED.store(i + 1, Relaxed);
+            if random.below(8) == 0 {
+                delay(random.below(4)).unwrap();
+            }
+        }
+    }
+
+    /// Competes for the packets, so that the pool runs out of them.
+    fn borrow() {
+        let mut random = Random(6);
+        loop {
+            let mut packet = POOL.get().unwrap();
+            packet.fill(u32::MAX);
+            delay(random.below(3)).unwrap();
+            assert_filled_with(&packet, u32::MAX);
+            BORROWED.fetch_add(1, Relaxed);
+        }
+    }
+
+    fn wait_for_flags() {
+        loop {
+            assert_eq!(FLAGS.wait(Until::all(0b111).consume()), Ok(0b111));
+            COMPLETE_SEEN.fetch_add(1, Relaxed);
+        }
+    }
+
+    let entries: [(u8, fn()); 4] = [(7, forward), (6, receive), (8, borrow), (5, wait_for_flags)];
+    let tasks = array::from_fn::<_, 4, _>(|i| {
+        let (priority, entry) = entries[i];
+        TASKS[i].spawn("hands over", priority, entry).unwrap()
+    });
+    Irq::Timer.enable(IRQ_PRIORITY, || {
+        static RANDOM: AtomicU32 = AtomicU32::new(1);
+        static FLAGS_SET: AtomicU32 = AtomicU32::new(0);
+        let mut random = Random(RANDOM.load(Relaxed));
+        if let Ok(mut packet) = POOL.try_get() {
+            let i = SENT.load(Relaxed);
+            packet.fill(i);
+            // If the queue is full, the packet returns to the pool.
+            if PACKETS.try_send(packet).is_ok() {
+                SENT.store(i + 1, Relaxed);
+            }
+        }
+        // The task that waits for all three is the most urgent one, so it is always in time.
+        let flag = 1 << random.below(3);
+        FLAGS.set(flag);
+        let flags = FLAGS_SET.load(Relaxed) | flag;
+        COMPLETE.fetch_add((flags == 0b111).into(), Relaxed);
+        FLAGS_SET.store(if flags == 0b111 { 0 } else { flags }, Relaxed);
+
+        timer::interrupt_after(PERIOD / 2 + random.below(PERIOD));
+        RANDOM.store(random.0, Relaxed);
+    });
+    timer::interrupt_after(20);
+    delay(5000).unwrap();
+    Irq::Timer.disable();
+    delay(100).unwrap();
+
+    let counts = [&SENT, &BORROWED, &COMPLETE].map(|n| n.load(Relaxed));
+    hprintln!("  messages, loans, sets of flags: {:?}", counts);
+    assert!(counts.iter().all(|&n| n > 500));
+    assert_eq!(RECEIVED.load(Relaxed), counts[0]);
+    assert_eq!(COMPLETE_SEEN.load(Relaxed), counts[2]);
+    for task in tasks {
+        task.delete().unwrap();
+    }
+}
+
+fn timers_are_on_time() {
+    const PERIOD: u32 = 3;
+    static SERVICE: Task<256> = Task::new();
+    static FIRST: AtomicU32 = AtomicU32::new(0);
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    static PERIODIC: Timer = Timer::new(|| {
+        assert_eq!(now(), FIRST.load(Relaxed) + CALLS.fetch_add(1, Relaxed) * PERIOD);
+    });
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static DUE: AtomicU32 = AtomicU32::new(0);
+    static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+    static ONCE: Timer = Timer::new(|| {
+        assert_eq!(now(), DUE.load(Relaxed));
+        TIMEOUTS.fetch_add(1, Relaxed);
+        RUNNING.store(false, Relaxed);
+    });
+
+    let service = SERVICE.spawn("timers", 5, ucosiii::timer::run).unwrap();
+    // Starts the second timer again some time after it has gone off.
+    Irq::Timer.enable(IRQ_PRIORITY, || {
+        if !RUNNING.swap(true, Relaxed) {
+            let delay = 1 + timer::now() % 5;
+            DUE.store(now() + delay, Relaxed);
+            ONCE.start_once(delay);
+        }
+        timer::interrupt_after(TICK_CYCLES + timer::now() % 100);
+    });
+    timer::interrupt_after(20);
+    critical_section::with(|_| {
+        FIRST.store(now() + 1, Relaxed);
+        PERIODIC.start_periodic(1, PERIOD);
+    });
+    delay(1 + 1000 * PERIOD).unwrap();
+    Irq::Timer.disable();
+    assert!(PERIODIC.stop());
+
+    let timeouts = TIMEOUTS.load(Relaxed);
+    hprintln!("  timeouts: {}", timeouts);
+    assert_eq!(CALLS.load(Relaxed), 1001);
+    assert!(timeouts > 500);
+    service.delete().unwrap();
 }

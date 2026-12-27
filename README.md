@@ -10,6 +10,9 @@ A preemptive real-time kernel for Cortex-M microcontrollers, written in Rust and
 - **Scheduling**: 64 priorities (up to 256), and time slicing among tasks of the same priority.
 - **Semaphores and mutexes** with timeouts. A mutex owns the data that it protects. Priority
   inheritance works across several mutexes and through chains of waiting tasks.
+- **Message queues and memory pools** pass data on, without copying it if it is large. **Event flags**
+  let a task wait for several things at once.
+- **Software timers** call a function once or periodically, and periodic ones do not drift.
 - **Interrupt handlers** call the kernel like tasks do. A task that they wake runs as soon as they
   return. If required, urgent interrupts can be exempted from being masked by the kernel.
 - **Safe**: applications need no `unsafe`, and no heap. Stack overflows are detected.
@@ -84,6 +87,7 @@ cd examples/stm32f401
 cargo run --release --bin blink                # two tasks
 cargo run --release --bin producer_consumer    # a semaphore
 cargo run --release --bin priority_inversion   # a mutex with priority inheritance
+cargo run --release --bin serial_lines         # a queue, a pool, event flags and a timer
 ```
 
 If you know μC/OS-III, search the documentation (`cargo doc --open --target thumbv7em-none-eabihf`)
@@ -91,9 +95,9 @@ for the names you are used to: `OSSemPend` leads to `Semaphore::wait`, for examp
 
 ## What to know
 
-- **Stack size.** A task that only waits needs about 30 words, or 64 if it uses the FPU, but about
-  180 if the kernel is compiled without optimisation. `TaskHandle::stack_unused` tells how much of
-  its stack a task has never used.
+- **Stack size.** A task that only waits needs 30 to 50 words, depending on what for, and 34 more if
+  it uses the FPU. If the kernel is compiled without optimisation, it needs up to 220.
+  `TaskHandle::stack_unused` tells how much of its stack a task has never used.
 - **Stack overflow** is noticed at the next context switch, and causes a panic which names the task.
   Until then, the task may already have overwritten other data.
 - **Sleep.** When no task is ready, the processor waits for an interrupt with `wfi`. If this makes
@@ -103,7 +107,9 @@ for the names you are used to: `OSSemPend` leads to `Semaphore::wait`, for examp
   the ticks, disable the default feature `systick`, start the kernel with `start_without_tick`, and
   call `time::tick` from the interrupt handler of that timer.
 - **Interrupts are masked** while the kernel updates its data. How long that takes depends on the
-  number of tasks that are sleeping, or waiting for the same object, as these are in sorted lists.
+  number of tasks that are sleeping, or waiting for the same object, and on the number of timers that
+  are running, as all these are in sorted lists. It also depends on the size of messages, which are
+  copied into and out of queues. Send large ones as a `Pooled` buffer, which is just a reference.
 
 The [changelog](CHANGELOG.md) describes what has changed since version 0.1, and how to migrate.
 
@@ -179,7 +185,8 @@ src/
 ├── list.rs          the linked list that all queues are made of
 ├── tcb.rs           the task control block
 ├── critical.rs      the kernel lock, and the cells that it protects
-├── task.rs, sync/, time.rs, sched.rs, config.rs, error.rs     the API
+├── waiters.rs       hands data over to waiting tasks
+├── task.rs, sync/, pool.rs, time.rs, timer.rs, sched.rs, config.rs, error.rs     the API
 └── port/            what depends on the processor: armv7m.rs, and sim.rs for the simulation
 tests/               tests in the simulation
 qemu/                tests and benchmarks on emulated processors

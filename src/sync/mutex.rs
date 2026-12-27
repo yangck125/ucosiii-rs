@@ -115,6 +115,7 @@ unsafe impl<T: ?Sized + Send> Sync for Mutex<T> {}
 
 impl<T> Mutex<T> {
     /// Creates an unlocked mutex.
+    #[doc(alias = "OSMutexCreate")]
     pub const fn new(value: T) -> Self {
         Mutex { raw: RawMutex::new(), data: UnsafeCell::new(value) }
     }
@@ -203,6 +204,7 @@ unsafe impl<T: ?Sized + Send> Sync for ReentrantMutex<T> {}
 
 impl<T> ReentrantMutex<T> {
     /// Creates an unlocked mutex.
+    #[doc(alias = "OSMutexCreate")]
     pub const fn new(value: T) -> Self {
         ReentrantMutex { raw: RawMutex::new(), depth: AtomicU8::new(0), data: value }
     }

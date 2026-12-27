@@ -19,7 +19,7 @@ cortex-m-rt = "0.7"
 defmt = "1"
 defmt-rtt = "1"
 panic-probe = { version = "1", features = ["print-defmt"] }
-stm32-metapac = { version = "21", features = ["stm32f401re"] }
+stm32-metapac = { version = "21", features = ["stm32f401re", "rt"] }
 
 # Without any optimisation, tasks need several times as much stack.
 [profile.dev]

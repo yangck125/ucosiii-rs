@@ -8,13 +8,37 @@ use core::{
 use crate::{
     critical::{Cs, CsCell},
     error::{Error, Result},
-    list::{Link, List, Queued},
+    list::{Link, Linked, List},
     port,
     sync::RawMutex,
     time::Ticks,
 };
 
 pub(crate) type TaskRef = &'static Tcb;
+
+/// Link for the ready queue and for wait queues.
+pub(crate) struct Queued;
+
+impl Linked for Queued {
+    type Item = Tcb;
+
+    #[inline]
+    fn link(task: &Tcb) -> &Link<Tcb> {
+        &task.queued
+    }
+}
+
+/// Link for the timeout queue.
+pub(crate) struct Timed;
+
+impl Linked for Timed {
+    type Item = Tcb;
+
+    #[inline]
+    fn link(task: &Tcb) -> &Link<Tcb> {
+        &task.timed
+    }
+}
 
 /// Tasks waiting for a kernel object, most urgent first.
 pub(crate) type WaitQueue = List<Queued>;
@@ -32,10 +56,10 @@ pub(crate) enum State {
     Ready,
     /// Waiting for time to pass.
     Sleeping,
-    /// Waiting for a semaphore.
-    WaitingForSemaphore(&'static WaitQueue),
     /// Waiting for a mutex.
     WaitingForMutex(&'static RawMutex),
+    /// Waiting for any other object, in the queue given.
+    Waiting(&'static WaitQueue),
 }
 
 impl State {
@@ -43,8 +67,8 @@ impl State {
     #[inline]
     pub fn wait_queue(self) -> Option<&'static WaitQueue> {
         match self {
-            State::WaitingForSemaphore(waiters) => Some(waiters),
             State::WaitingForMutex(mutex) => Some(&mutex.waiters),
+            State::Waiting(waiters) => Some(waiters),
             State::Dormant | State::Ready | State::Sleeping => None,
         }
     }
@@ -69,12 +93,15 @@ pub(crate) struct Tcb {
     /// The context switch refuses to save registers below this address.
     pub stack_limit: AtomicPtr<u32>,
 
-    pub queued: Link,
-    pub timed: Link,
-    /// Tick at which the current delay or timeout ends. Only meaningful in the timer queue.
+    pub queued: Link<Tcb>,
+    pub timed: Link<Tcb>,
+    /// Tick at which the current delay or timeout ends. Only meaningful in the timeout queue.
     pub deadline: CsCell<Ticks>,
 
     pub state: CsCell<State>,
+    /// Data on the stack of the task that the object it is waiting for may access. Only
+    /// meaningful in the queue of a [`Waiters`](crate::waiters::Waiters), which knows the type.
+    pub lent: AtomicPtr<()>,
     /// Mutexes owned by the task, linked through [`RawMutex::next_owned`].
     pub owned: CsCell<Option<&'static RawMutex>>,
     pub name: CsCell<Option<&'static str>>,
@@ -102,6 +129,7 @@ impl Tcb {
             timed: Link::new(),
             deadline: CsCell::new(0),
             state: CsCell::new(State::Dormant),
+            lent: AtomicPtr::new(ptr::null_mut()),
             owned: CsCell::new(None),
             name: CsCell::new(None),
             time_slice: CsCell::new(0),

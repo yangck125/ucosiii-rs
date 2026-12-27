@@ -173,7 +173,7 @@ impl TaskHandle {
             _ if self.0.suspended.get(cs) > 0 => TaskState::Suspended,
             State::Ready => TaskState::Ready,
             State::Sleeping => TaskState::Delayed,
-            State::WaitingForSemaphore(_) | State::WaitingForMutex(_) => TaskState::Waiting,
+            State::WaitingForMutex(_) | State::Waiting(_) => TaskState::Waiting,
         })
     }
 
@@ -255,7 +255,7 @@ pub enum TaskState {
     Ready,
     /// It is in a [`delay`](crate::time::delay).
     Delayed,
-    /// It is waiting for a semaphore or a mutex.
+    /// It is waiting for a semaphore, a mutex or another kernel object.
     Waiting,
     /// It is suspended, whatever else it is doing.
     Suspended,

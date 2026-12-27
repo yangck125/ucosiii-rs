@@ -43,6 +43,7 @@ use crate::{
     task::{Task, TaskHandle},
     tcb::{State, TaskRef},
     time::Ticks,
+    timer,
 };
 
 // ---- The simulated processor. Only the thread that has the baton accesses it. ----
@@ -252,7 +253,10 @@ pub fn run_from(first_tick: Ticks, priority: u8, main: impl FnOnce() + Send + 's
     for flag in [&MASKED, &IN_ISR, &SWITCH_PENDING, &OVER] {
         flag.store(false, Relaxed);
     }
-    critical::with(|cs| kernel::reset(cs, first_tick));
+    critical::with(|cs| {
+        kernel::reset(cs, first_tick);
+        timer::reset(cs);
+    });
 
     let main = move || {
         main();
@@ -266,7 +270,7 @@ pub fn run_from(first_tick: Ticks, priority: u8, main: impl FnOnce() + Send + 's
     // This thread is now the idle task: it continues here whenever all tasks are waiting.
     let mut idle_ticks = 0;
     while !OVER.load(Relaxed) {
-        let deadlocked = !critical::with(kernel::has_timers) && lock(&ON_UNMASK).is_none();
+        let deadlocked = !critical::with(kernel::has_timeouts) && lock(&ON_UNMASK).is_none();
         if deadlocked || idle_ticks == MAX_IDLE_TICKS {
             finish(Some(Box::new("all tasks are waiting, and nothing will wake them")));
         } else {

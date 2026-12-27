@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+
+- `sync::Queue` passes messages of any type from tasks and interrupt handlers to tasks. Sending can
+  wait for space as well, and a message that was not sent is returned.
+- `sync::EventFlags`, a group of 32 flags. Tasks wait until any or all of some flags are set or clear,
+  and can consume those that ended the wait.
+- `pool::Pool`, a memory pool. What is taken from it returns by itself when it is dropped. With a
+  queue, buffers get from an interrupt handler to a task and back without being copied.
+- `timer::Timer` calls a function once or periodically, in a task that calls `timer::run`.
+- The example `serial_lines` shows how these work together.
+
+These services correspond to `OSQ…`, `OSFlag…`, `OSMem…` and `OSTmr…` of μC/OS-III. A program that does
+not use them runs at the same speed as before. A minimal one takes 16 bytes more flash, and 4 bytes
+more RAM at most.
+
+### Changed
+
+- As the error of a queue converts to `ucosiii::Error`, the compiler can no longer guess the error type
+  of a closure whose result is only used with `?`. Write `|| -> ucosiii::Result<_> { … }`.
+
 ## 0.2.0
 
 A redesign of the whole kernel. The API has changed, see [Migration](#migration).

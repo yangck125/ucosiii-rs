@@ -1,25 +1,36 @@
 //! Random operations on shared objects, with interrupts at random points inside the kernel.
 //!
 //! After every one of these interrupts, the internal data of the kernel is checked. The tasks
-//! check what they can see from the outside: mutual exclusion, that no signal is lost or taken
-//! twice, that no more urgent task is kept waiting, and that timeouts are neither early nor late.
+//! check what they can see from the outside: mutual exclusion, that no signal or message is lost
+//! or taken twice, that nobody waits for something that has happened already, and that neither
+//! timeouts nor timers are early.
 //!
 //! Every run is determined by a seed, which is part of the output if the test fails. Set
 //! `STRESS_SEEDS` to a range such as `0..1000` for more runs.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use std::{
+    mem,
+    sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+};
 
 use ucosiii::{
-    Error, sched, sim,
-    sync::{Mutex, MutexGuard, ReentrantMutex, Semaphore},
+    Error,
+    pool::{Pool, Pooled},
+    sched, sim,
+    sync::{EventFlags, Mutex, MutexGuard, Queue, ReentrantMutex, Semaphore, Until},
     task::{self, Task, TaskHandle, TaskState},
-    time::{delay, now},
+    time::{Ticks, delay, now},
+    timer::{self, Timer},
 };
 
 const WORKERS: usize = 6;
 static WORKER_TASKS: [Task<256>; WORKERS] = [const { Task::new() }; WORKERS];
 /// These get deleted while they are doing something.
 static VICTIM_TASKS: [Task<256>; 8] = [const { Task::new() }; 8];
+static TIMER_TASK: Task<256> = Task::new();
 
 static SEMAPHORES: [Semaphore; 2] = [const { Semaphore::new(0) }; 2];
 /// How often each semaphore was signalled minus how often it was taken.
@@ -29,6 +40,41 @@ static BALANCE: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
 static MUTEXES: [Mutex<usize>; 3] = [const { Mutex::new(NOBODY) }; 3];
 const NOBODY: usize = usize::MAX;
 static REENTRANT: ReentrantMutex<AtomicU32> = ReentrantMutex::new(AtomicU32::new(0));
+
+/// From everybody to the main task: who has sent the message, and how many that one sent before.
+static ORDERED: Queue<(usize, u32), 3> = Queue::new();
+static SENT: [AtomicU32; WORKERS + 1] = [const { AtomicU32::new(0) }; WORKERS + 1];
+/// The number of the interrupt handler as a sender.
+const HANDLER: usize = WORKERS;
+
+/// As with the mutexes, the data is the number of the user.
+static POOL: Pool<usize, 3> = Pool::new([NOBODY; 3]);
+/// Values on their way from one user to the next.
+static PASSED_ON: Queue<Pooled<usize>, 2> = Queue::new();
+const IN_QUEUE: usize = NOBODY - 1;
+
+static FLAGS: EventFlags = EventFlags::new(0);
+/// Which flags each worker is waiting for, if that is what it is doing.
+static CONDITIONS: [StdMutex<Option<Until>>; WORKERS] = [const { StdMutex::new(None) }; WORKERS];
+
+static ONE_SHOT: Timer = Timer::new(|| _ = CALLS.fetch_add(1, Relaxed));
+static CALLS: AtomicU32 = AtomicU32::new(0);
+/// How often the timer was started minus how often it was stopped in time.
+static EXPECTED_CALLS: AtomicU32 = AtomicU32::new(0);
+
+static PERIODIC: Timer = Timer::new(|| {
+    let periods = PERIODS.fetch_add(1, Relaxed);
+    let due = FIRST_PERIOD.load(Relaxed).wrapping_add(periods * PERIOD);
+    assert!(now().wrapping_sub(due) < 1 << 31, "the timer is early");
+});
+const PERIOD: Ticks = 7;
+static FIRST_PERIOD: AtomicU32 = AtomicU32::new(0);
+static PERIODS: AtomicU32 = AtomicU32::new(0);
+
+// For the victims, which must never get anything, as it could get lost when they are deleted.
+static FULL: Queue<u32, 1> = Queue::new();
+static EMPTY: Pool<u32, 1> = Pool::new([0]);
+const NEVER: Until = Until::any(1 << 31);
 
 /// Tells the workers to finish.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -53,17 +99,64 @@ impl Random {
     }
 }
 
+// ---- What both tasks and interrupt handlers do ----
+
 fn signal(i: usize) {
     BALANCE[i].fetch_add(1, Relaxed);
     SEMAPHORES[i].signal().unwrap();
 }
 
-/// Checks that a wait which began at `start` and timed out did so on time. It ends late only if
-/// the task did not get to run, for which there is no better excuse than being suspended or
-/// that others are more urgent.
-fn check_timeout(start: u32, ticks: u32) {
-    let elapsed = now().wrapping_sub(start);
-    assert!(elapsed >= ticks, "{elapsed} instead of {ticks}");
+fn change_flags(random: &mut Random) {
+    let mask = random.below(16) as u32;
+    if random.below(2) == 0 { FLAGS.set(mask) } else { FLAGS.clear(mask) }
+}
+
+fn use_timer(random: &mut Random) {
+    let restart = random.below(3) != 0;
+    // Nobody else may use the timer in between.
+    sim::with_interrupts_masked(|| {
+        if ONE_SHOT.stop() {
+            EXPECTED_CALLS.fetch_sub(1, Relaxed);
+        }
+        if restart {
+            ONE_SHOT.start_once(random.below(10) as u32);
+            EXPECTED_CALLS.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+fn use_pooled(user: usize, mut value: Pooled<usize>, random: &mut Random, work: fn(&mut Random)) {
+    assert_eq!(*value, NOBODY);
+    *value = user;
+    work(random);
+    assert_eq!(*value, user, "somebody else has used the value");
+    *value = IN_QUEUE;
+    // Fails if the queue is full. Then the value has to come back.
+    let ticks = if user == HANDLER { 0 } else { random.below(4) as u32 };
+    if let Err(error) = PASSED_ON.send_timeout(value, ticks) {
+        let mut value = error.message;
+        assert_eq!(*value, IN_QUEUE);
+        *value = NOBODY;
+    }
+}
+
+fn return_to_pool(mut value: Pooled<usize>) {
+    assert_eq!(*value, IN_QUEUE);
+    *value = NOBODY;
+}
+
+// ---- Workers ----
+
+/// Checks that a wait which began at `start` did not time out early, and that a call without a
+/// timeout did not wait. A timeout can be noticed late, as the task may not get to run.
+fn check_failure(error: Error, start: Ticks, ticks: Ticks) {
+    match error {
+        Error::Timeout => {
+            let elapsed = now().wrapping_sub(start);
+            assert!(ticks > 0 && elapsed >= ticks, "{elapsed} instead of {ticks}");
+        }
+        error => assert_eq!((error, ticks), (Error::WouldBlock, 0)),
+    }
 }
 
 fn work(id: usize, mut random: Random) {
@@ -72,21 +165,17 @@ fn work(id: usize, mut random: Random) {
         assert_eq!(task::current(), Some(me), "the wrong task is running");
         let start = now();
         let ticks = random.below(6) as u32;
-        match random.below(12) {
-            0 => {
-                delay(ticks).unwrap();
-            }
+        match random.below(20) {
+            0 => delay(ticks).unwrap(),
             1 | 2 => {
                 let i = random.below(2);
                 match SEMAPHORES[i].wait_timeout(ticks) {
                     Ok(()) => _ = BALANCE[i].fetch_sub(1, Relaxed),
-                    Err(Error::Timeout) => check_timeout(start, ticks),
-                    Err(error) => assert_eq!((error, ticks), (Error::WouldBlock, 0)),
+                    Err(error) => check_failure(error, start, ticks),
                 }
             }
             3 => signal(random.below(2)),
-            // In random order, so deadlocks occur, but do not last thanks to the timeouts.
-            4..=6 => use_mutexes(id, &mut random, 3),
+            4..=6 => use_mutexes(id, &mut random),
             7 => {
                 let lock = sched::lock().unwrap();
                 let i = random.below(2);
@@ -111,6 +200,31 @@ fn work(id: usize, mut random: Random) {
             }
             9 => task::yield_now().unwrap(),
             10 => me.set_time_slice(random.below(4) as u16),
+            11 | 12 => {
+                let message = (id, SENT[id].load(Relaxed));
+                match ORDERED.send_timeout(message, ticks) {
+                    Ok(()) => _ = SENT[id].fetch_add(1, Relaxed),
+                    Err(error) => {
+                        assert_eq!(error.message, message);
+                        check_failure(error.error, start, ticks);
+                    }
+                }
+            }
+            13 => match POOL.get_timeout(ticks) {
+                Ok(value) => use_pooled(id, value, &mut random, |random| match random.below(3) {
+                    0 => delay(1).unwrap(),
+                    1 => sim::tick(),
+                    _ => {}
+                }),
+                Err(error) => check_failure(error, start, ticks),
+            },
+            14 => match PASSED_ON.recv_timeout(ticks) {
+                Ok(value) => return_to_pool(value),
+                Err(error) => check_failure(error, start, ticks),
+            },
+            15 | 16 => wait_for_flags(id, &mut random, ticks),
+            17 => change_flags(&mut random),
+            18 => use_timer(&mut random),
             // Ends this task. The main task will start another one.
             _ if random.below(4) == 0 => return,
             _ => sim::tick(),
@@ -118,50 +232,103 @@ fn work(id: usize, mut random: Random) {
     }
 }
 
-fn use_mutexes(id: usize, random: &mut Random, depth: usize) {
-    if depth == 0 {
-        return;
-    }
-    let start = now();
-    let ticks = random.below(8) as u32;
-    let mutex = random.pick(&[0, 1, 2]);
-    let mut guard: MutexGuard<usize> = match MUTEXES[mutex].lock_timeout(ticks) {
-        Ok(guard) => guard,
-        Err(Error::Timeout) => return check_timeout(start, ticks),
-        Err(Error::WouldBlock) => return assert_eq!(ticks, 0),
-        Err(Error::AlreadyOwned) => return,
-        Err(error) => panic!("{error}"),
+/// Locks and releases mutexes in random order. This leads to deadlocks, but they do not last thanks
+/// to the timeouts.
+fn use_mutexes(id: usize, random: &mut Random) {
+    let mut guards: Vec<MutexGuard<usize>> = vec![];
+    let release = |mut guard: MutexGuard<usize>| {
+        assert_eq!(*guard, id, "somebody else has used the data");
+        *guard = NOBODY;
     };
-    assert_eq!(*guard, NOBODY);
-    *guard = id;
-    match random.below(4) {
-        0 => delay(1).unwrap(),
-        1 => sim::tick(),
-        _ => use_mutexes(id, random, depth - 1),
+    for _ in 0..random.below(8) {
+        let start = now();
+        let ticks = random.below(8) as u32;
+        match random.below(5) {
+            0 => delay(1).unwrap(),
+            1 => sim::tick(),
+            2 if !guards.is_empty() => release(guards.swap_remove(random.below(guards.len()))),
+            _ => match MUTEXES[random.below(3)].lock_timeout(ticks) {
+                Ok(mut guard) => {
+                    assert_eq!(mem::replace(&mut *guard, id), NOBODY);
+                    guards.push(guard);
+                }
+                Err(Error::AlreadyOwned) => {}
+                Err(error) => check_failure(error, start, ticks),
+            },
+        }
     }
-    assert_eq!(*guard, id, "somebody else has used the data");
-    *guard = NOBODY;
+    guards.into_iter().for_each(release);
 }
+
+fn wait_for_flags(id: usize, random: &mut Random, ticks: Ticks) {
+    let mask = random.below(16) as u32;
+    let (until, all) = random.pick(&[
+        (Until::any(mask), false),
+        (Until::all(mask), true),
+        (Until::any_clear(mask), false),
+        (Until::all_clear(mask), true),
+    ]);
+    let consume = random.below(2) == 0;
+    let start = now();
+    *CONDITIONS[id].lock().unwrap() = Some(until);
+    let result = FLAGS.wait_timeout(if consume { until.consume() } else { until }, ticks);
+    *CONDITIONS[id].lock().unwrap() = None;
+    match result {
+        Ok(met_by) => {
+            assert_eq!(met_by & !mask, 0);
+            assert!(if all { met_by == mask } else { met_by != 0 });
+        }
+        Err(error) => check_failure(error, start, ticks),
+    }
+}
+
+// ---- Interrupts ----
 
 /// What an interrupt handler does. Some of it fails, depending on the state of the task.
 fn interfere(random: &mut Random, tasks: &[TaskHandle]) {
-    match random.below(40) {
-        0..=3 => sim::tick(),
-        4..=6 => signal(random.below(2)),
+    match random.below(60) {
+        0..=4 => sim::tick(),
+        5..=7 => signal(random.below(2)),
         // Suspended tasks have to be resumed at some time, so that is more likely.
-        7 => _ = random.pick(tasks).suspend(),
-        8 | 9 => _ = random.pick(tasks).resume(),
-        10 => _ = random.pick(tasks).cancel_delay(),
-        11 => random.pick(tasks).set_time_slice(random.below(4) as u16),
-        12 => {
+        8 => _ = random.pick(tasks).suspend(),
+        9 | 10 => _ = random.pick(tasks).resume(),
+        11 => _ = random.pick(tasks).cancel_delay(),
+        12 => random.pick(tasks).set_time_slice(random.below(4) as u16),
+        13 => {
             let i = random.below(2);
             if SEMAPHORES[i].try_wait().is_ok() {
                 BALANCE[i].fetch_sub(1, Relaxed);
             }
         }
+        14 | 15 => {
+            if ORDERED.try_send((HANDLER, SENT[HANDLER].load(Relaxed))).is_ok() {
+                SENT[HANDLER].fetch_add(1, Relaxed);
+            }
+        }
+        16 => {
+            if let Ok(value) = POOL.try_get() {
+                use_pooled(HANDLER, value, random, |_| {});
+            }
+        }
+        17 => _ = PASSED_ON.try_recv().map(return_to_pool),
+        18 | 19 => change_flags(random),
+        20 => use_timer(random),
         _ => {}
     }
 }
+
+/// Nobody may be waiting for flags that are in the desired state already.
+fn check_conditions(workers: &[TaskHandle]) {
+    for (worker, condition) in workers.iter().zip(&CONDITIONS) {
+        if let Some(until) = *condition.lock().unwrap()
+            && worker.state() == TaskState::Waiting
+        {
+            assert_eq!(FLAGS.try_wait(until), Err(Error::WouldBlock));
+        }
+    }
+}
+
+// ---- The main task ----
 
 fn spawn_worker(id: usize, random: &mut Random) -> TaskHandle {
     let priority = 5 + random.below(4) as u8;
@@ -170,16 +337,17 @@ fn spawn_worker(id: usize, random: &mut Random) -> TaskHandle {
 }
 
 fn spawn_victim(i: usize, random: &mut Random) -> TaskHandle {
-    let kind = random.below(4);
+    let kind = random.below(8);
     let priority = 5 + random.below(4) as u8;
     let task = VICTIM_TASKS[i].spawn("victim", priority, move || {
         loop {
             match kind {
                 0 => delay(1000).unwrap(),
-                // Does not take any signals, so that it cannot get deleted between taking one and
-                // adjusting the balance.
-                1 => while !matches!(REENTRANT.lock_timeout(3), Err(Error::Timeout)) {},
-                2 => task::yield_now().unwrap(),
+                1 | 2 => while !matches!(REENTRANT.lock_timeout(3), Err(Error::Timeout)) {},
+                3 => task::yield_now().unwrap(),
+                4 => assert_eq!(FULL.send_timeout(1, 3).unwrap_err().error, Error::Timeout),
+                5 => assert_eq!(EMPTY.get_timeout(3).err(), Some(Error::Timeout)),
+                6 => assert_eq!(FLAGS.wait_timeout(NEVER, 3), Err(Error::Timeout)),
                 _ => sim::tick(),
             }
         }
@@ -187,23 +355,43 @@ fn spawn_victim(i: usize, random: &mut Random) -> TaskHandle {
     task.unwrap()
 }
 
+/// How many messages the main task has received from each sender.
+struct Received([u32; WORKERS + 1]);
+
+impl Received {
+    /// Messages from the same sender must be complete and in order.
+    fn check(&mut self, (sender, n): (usize, u32)) {
+        assert_eq!(n, self.0[sender], "sender {sender}");
+        self.0[sender] += 1;
+    }
+}
+
 fn run(seed: u32) {
-    STOP.store(false, Relaxed);
     let mut random = Random::new(seed);
     // Close to the end, so that the tick counter overflows during the test.
     let first_tick = [0, u32::MAX - 100][seed as usize % 2];
     sim::run_from(first_tick, 1, move || {
-        for (semaphore, balance) in SEMAPHORES.iter().zip(&BALANCE) {
-            // Tasks of the previous run are gone, so nobody is waiting.
-            semaphore.set(0).unwrap();
-            balance.store(0, Relaxed);
-        }
+        // Tasks of the previous run are gone, so nobody is waiting.
+        STOP.store(false, Relaxed);
+        SEMAPHORES.iter().for_each(|semaphore| semaphore.set(0).unwrap());
+        let counters = [&BALANCE[..], &SENT[..]].into_iter().flatten();
+        counters.chain([&CALLS, &EXPECTED_CALLS, &PERIODS]).for_each(|n| n.store(0, Relaxed));
+        CONDITIONS.iter().for_each(|condition| *condition.lock().unwrap() = None);
+        FLAGS.clear(u32::MAX);
+        while ORDERED.try_recv().is_ok() {}
+        while FULL.try_send(0).is_ok() {}
+        let _the_only_one = EMPTY.try_get().unwrap();
+
         let mut victims: Vec<_> =
             (0..VICTIM_TASKS.len()).map(|i| spawn_victim(i, &mut random)).collect();
         let mut tasks: Vec<_> = (0..WORKERS).map(|id| spawn_worker(id, &mut random)).collect();
         tasks.extend(&victims);
+        let service = TIMER_TASK.spawn("timers", 4 + random.below(5) as u8, timer::run).unwrap();
+        tasks.push(service);
         // The main task is one of those which wait for mutexes and thereby influence priorities.
         tasks.push(task::current().unwrap());
+        FIRST_PERIOD.store(now().wrapping_add(5), Relaxed);
+        PERIODIC.start_periodic(5, PERIOD);
 
         let mut interrupt_random = Random::new(!seed);
         let interrupted_tasks = tasks.clone();
@@ -214,11 +402,13 @@ fn run(seed: u32) {
             // Too slow for Miri to do it every time, and that is looking for other mistakes anyway.
             if !cfg!(miri) || interrupt_random.below(50) == 0 {
                 sim::audit(&interrupted_tasks);
+                check_conditions(&interrupted_tasks[..WORKERS]);
             }
         });
 
+        let mut received = Received([0; WORKERS + 1]);
         for _ in 0..60 {
-            delay(random.below(10) as u32).unwrap();
+            delay(random.below(8) as u32).unwrap();
             if let Some(&victim) = victims.last()
                 && random.below(4) == 0
             {
@@ -235,28 +425,52 @@ fn run(seed: u32) {
             if let Ok(guard) = MUTEXES[random.below(3)].lock_timeout(3) {
                 assert_eq!(*guard, NOBODY);
             }
+            for _ in 0..random.below(5) {
+                if let Ok(message) = ORDERED.recv_timeout(random.below(3) as u32) {
+                    received.check(message);
+                }
+            }
         }
 
         STOP.store(true, Relaxed);
-        let workers = &tasks[..WORKERS];
-        let finished = |worker: &TaskHandle| worker.state() == TaskState::Dormant;
+        let (_main, others) = tasks.split_last().unwrap();
+        let mut finished = false;
         for _ in 0..2000 {
-            if workers.iter().all(finished) {
+            // While there are victims, the workers may not get to run, as some of them never wait.
+            victims.retain(|victim| victim.delete().is_err());
+            finished = victims.is_empty()
+                && others[..WORKERS].iter().all(|worker| worker.state() == TaskState::Dormant);
+            if finished {
                 break;
             }
-            workers.iter().for_each(|worker| _ = worker.resume());
+            // Any task that is suspended could own a mutex that others are waiting for.
+            others.iter().for_each(|task| while task.resume().is_ok() {});
             delay(1).unwrap();
         }
-        assert!(workers.iter().all(finished), "a worker does not finish");
-        for (semaphore, balance) in SEMAPHORES.iter().zip(&BALANCE) {
-            // From here on, no interrupt can come between the two reads.
-            sim::with_interrupts_masked(|| {
-                assert_eq!(semaphore.count(), balance.load(Relaxed), "signals got lost");
-            });
+        assert!(finished, "a task does not finish");
+
+        // Now that nothing else is going on, the timers can catch up, and everything adds up.
+        sim::on_unmask(|| {});
+        while service.resume().is_ok() {}
+        delay(1).unwrap();
+
+        let balance = BALANCE.each_ref().map(|n| n.load(Relaxed));
+        assert_eq!(SEMAPHORES.each_ref().map(Semaphore::count), balance, "signals got lost");
+        assert!(MUTEXES.iter().all(|mutex| mutex.owner().is_none()));
+        while let Ok(message) = ORDERED.try_recv() {
+            received.check(message);
         }
-        for mutex in &MUTEXES {
-            assert_eq!(mutex.owner(), None);
+        assert_eq!(received.0, SENT.each_ref().map(|n| n.load(Relaxed)), "messages got lost");
+        while PASSED_ON.try_recv().map(return_to_pool).is_ok() {}
+        assert_eq!(POOL.available(), 3, "a value got lost");
+        if ONE_SHOT.stop() {
+            EXPECTED_CALLS.fetch_sub(1, Relaxed);
         }
+        assert_eq!(CALLS.load(Relaxed), EXPECTED_CALLS.load(Relaxed));
+        let since_first = now().wrapping_sub(FIRST_PERIOD.load(Relaxed));
+        // This task is more urgent than the service, so what is due right now has yet to happen.
+        assert_eq!(PERIODS.load(Relaxed), since_first.div_ceil(PERIOD));
+        sim::audit(&tasks);
     });
 }
 

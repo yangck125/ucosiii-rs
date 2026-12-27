@@ -31,6 +31,7 @@ pub struct Semaphore {
 
 impl Semaphore {
     /// Creates a semaphore that can be taken `count` times before it has to be signalled.
+    #[doc(alias = "OSSemCreate")]
     pub const fn new(count: u32) -> Self {
         Semaphore { waiters: WaitQueue::new(), count: CsCell::new(count) }
     }
@@ -55,7 +56,7 @@ impl Semaphore {
     }
 
     fn take(&'static self, timeout: Option<Ticks>) -> Result<()> {
-        kernel::wait(State::WaitingForSemaphore(&self.waiters), timeout, |cs| {
+        kernel::wait(State::Waiting(&self.waiters), timeout, |cs| {
             let count = self.count.get(cs);
             if count > 0 {
                 self.count.set(cs, count - 1);

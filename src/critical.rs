@@ -6,7 +6,7 @@
 
 #![allow(unsafe_code)]
 
-use core::{cell::Cell, marker::PhantomData};
+use core::{cell::Cell, marker::PhantomData, mem};
 
 use crate::port::{self, Mask};
 
@@ -67,6 +67,25 @@ impl<T> CsCell<T> {
     #[inline]
     pub fn replace(&self, _: Cs<'_>, value: T) -> T {
         self.0.replace(value)
+    }
+
+    #[inline]
+    pub fn into_inner(self) -> T {
+        self.0.into_inner()
+    }
+}
+
+impl<T> CsCell<Option<T>> {
+    /// Puts `value` into the cell, which must be empty. Unlike with `set`, the compiler does not
+    /// have to generate code for dropping what was there before.
+    #[inline]
+    pub fn fill(&self, _: Cs<'_>, value: T) {
+        mem::forget(self.0.replace(Some(value)));
+    }
+
+    #[inline]
+    pub fn take(&self, _: Cs<'_>) -> Option<T> {
+        self.0.take()
     }
 }
 

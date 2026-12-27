@@ -206,6 +206,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e74b78632cea498cfb28386a29f8bfae7476d6570a78733eb5fecbee66c2f4ce"
 dependencies = [
  "cortex-m",
+ "cortex-m-rt",
 ]
 
 [[package]]
@@ -265,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "ucosiii-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "cortex-m",
  "defmt",

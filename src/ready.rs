@@ -5,8 +5,8 @@ use core::ptr;
 use crate::{
     config::PRIORITY_LEVELS,
     critical::{Cs, CsCell},
-    list::{List, Queued},
-    tcb::TaskRef,
+    list::List,
+    tcb::{Queued, TaskRef},
 };
 
 pub(crate) struct ReadyQueue {

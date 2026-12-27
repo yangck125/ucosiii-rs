@@ -2,8 +2,10 @@
 //!
 //! - [`task`]: tasks with fixed priorities, of which the most urgent one that is ready runs.
 //!   Tasks of the same priority take turns.
-//! - [`sync`]: semaphores, and mutexes with priority inheritance.
+//! - [`sync`]: semaphores, mutexes with priority inheritance, message queues and event flags.
+//! - [`pool`]: memory pools.
 //! - [`time`]: delays, and conversion of times to ticks.
+//! - [`timer`]: functions that are called later, or periodically.
 //! - [`sched`]: the scheduler lock.
 //! - [`config`]: settings that can be overridden at build time.
 //!
@@ -64,6 +66,7 @@ mod critical;
 mod error;
 mod kernel;
 mod list;
+pub mod pool;
 mod port;
 mod ready;
 pub mod sched;
@@ -71,6 +74,8 @@ pub mod sync;
 pub mod task;
 mod tcb;
 pub mod time;
+pub mod timer;
+mod waiters;
 
 pub use error::{Error, Result};
 #[cfg(not(target_os = "none"))]

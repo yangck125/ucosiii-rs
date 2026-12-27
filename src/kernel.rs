@@ -6,13 +6,13 @@
 //!    suspended.
 //! 2. A task is in the wait queue that its state names, and in no other. Wait queues are sorted
 //!    by effective priority.
-//! 3. The timer queue holds the sleeping tasks and those waiting with a timeout, sorted by
+//! 3. The timeout queue holds the sleeping tasks and those waiting with a timeout, sorted by
 //!    deadline.
 //! 4. The effective priority of a task is the most urgent among its base priority and the
 //!    effective priorities of the tasks waiting for mutexes it owns.
 //! 5. `SWITCH.next` is the most urgent ready task, or idle if there is none. While the scheduler
-//!    is locked it is the current task. Only [`tick`] lets this lag behind until it has fired all
-//!    timers, which goes unnoticed because no task can run before it returns.
+//!    is locked it is the current task. Only [`tick`] lets this lag behind until it has dealt with
+//!    all timeouts, which goes unnoticed because no task can run before it returns.
 
 use core::{
     ptr,
@@ -23,11 +23,11 @@ use crate::{
     config::TIME_SLICE,
     critical::{self, Cs, CsCell},
     error::{Error, Result},
-    list::{List, Timed},
+    list::List,
     port::{self, Mask},
     ready::ReadyQueue,
     sync::RawMutex,
-    tcb::{Outcome, State, TaskRef, Tcb, WaitQueue},
+    tcb::{Outcome, State, TaskRef, Tcb, Timed, WaitQueue},
     time::Ticks,
 };
 
@@ -50,12 +50,12 @@ pub(crate) static SWITCH: Switch =
 pub(crate) static IDLE: Tcb = Tcb::new();
 
 static READY: ReadyQueue = ReadyQueue::new();
-static TIMERS: List<Timed> = List::new();
+static TIMEOUTS: List<Timed> = List::new();
 
 /// The current tick.
 static NOW: AtomicU32 = AtomicU32::new(0);
-/// All timers with a deadline up to this tick have fired. Lags behind `NOW` only within `tick`.
-static FIRED: CsCell<Ticks> = CsCell::new(0);
+/// All timeouts up to this tick have expired. Lags behind `NOW` only within `tick`.
+static EXPIRED: CsCell<Ticks> = CsCell::new(0);
 
 /// Begins scheduling. The caller becomes the idle task.
 pub(crate) fn start(cs: Cs<'_>) {
@@ -101,10 +101,10 @@ fn transition(cs: Cs<'_>, task: TaskRef, from: State, to: State) {
                 READY.remove(cs, task);
             }
         }
-        State::Sleeping => TIMERS.remove(cs, task),
-        State::WaitingForSemaphore(waiters) | State::WaitingForMutex(RawMutex { waiters, .. }) => {
+        State::Sleeping => TIMEOUTS.remove(cs, task),
+        State::WaitingForMutex(RawMutex { waiters, .. }) | State::Waiting(waiters) => {
             waiters.remove(cs, task);
-            TIMERS.remove(cs, task);
+            TIMEOUTS.remove(cs, task);
         }
     }
     task.state.set(cs, to);
@@ -115,7 +115,7 @@ fn transition(cs: Cs<'_>, task: TaskRef, from: State, to: State) {
                 make_runnable(cs, task);
             }
         }
-        State::WaitingForSemaphore(waiters) | State::WaitingForMutex(RawMutex { waiters, .. }) => {
+        State::WaitingForMutex(RawMutex { waiters, .. }) | State::Waiting(waiters) => {
             enqueue_waiter(cs, waiters, task);
         }
     }
@@ -196,8 +196,15 @@ pub(crate) fn wait(
     waiting.map_or(Ok(()), Tcb::outcome)
 }
 
+/// Puts the calling task into `state`, provided that it can wait here. As soon as the critical
+/// section ends, it has to call [`Tcb::outcome`], which is where it stops.
 #[inline(never)]
-fn begin_wait(cs: Cs<'_>, outer: Mask, state: State, timeout: Option<Ticks>) -> Result<TaskRef> {
+pub(crate) fn begin_wait(
+    cs: Cs<'_>,
+    outer: Mask,
+    state: State,
+    timeout: Option<Ticks>,
+) -> Result<TaskRef> {
     if timeout == Some(0) {
         return Err(Error::WouldBlock);
     }
@@ -205,16 +212,30 @@ fn begin_wait(cs: Cs<'_>, outer: Mask, state: State, timeout: Option<Ticks>) -> 
     task.set_outcome(Outcome::Pending);
     transition(cs, task, State::Ready, state);
     if let Some(ticks) = timeout {
-        let base = FIRED.get(cs);
-        let deadline = now().wrapping_add(ticks);
-        task.deadline.set(cs, deadline);
-        // Relative to `base`, so that the order survives the tick counter wrapping around.
-        TIMERS.insert_sorted(cs, task, |other| {
-            deadline.wrapping_sub(base) < other.deadline.get(cs).wrapping_sub(base)
-        });
+        add_timeout(cs, task, now().wrapping_add(ticks));
     }
     reschedule(cs);
     Ok(task)
+}
+
+fn add_timeout(cs: Cs<'_>, task: TaskRef, deadline: Ticks) {
+    task.deadline.set(cs, deadline);
+    // Relative to `base`, so that the order survives the tick counter wrapping around.
+    let base = EXPIRED.get(cs);
+    TIMEOUTS.insert_sorted(cs, task, |other| {
+        deadline.wrapping_sub(base) < other.deadline.get(cs).wrapping_sub(base)
+    });
+}
+
+/// Changes when the wait that `task` is in times out; `None` means never.
+pub(crate) fn change_timeout(cs: Cs<'_>, task: TaskRef, deadline: Option<Ticks>) {
+    let current = task.timed.is_linked(cs).then(|| task.deadline.get(cs));
+    if deadline != current {
+        TIMEOUTS.remove(cs, task);
+        if let Some(deadline) = deadline {
+            add_timeout(cs, task, deadline);
+        }
+    }
 }
 
 /// Returns the calling task, provided that it can give up the CPU here.
@@ -254,25 +275,25 @@ pub(crate) fn cancel_delay(task: TaskRef) -> Result<()> {
 /// Advances time by one tick. To be called from an interrupt handler.
 pub(crate) fn tick() {
     let mut elapsed = 1;
-    // One timer per critical section keeps the time with interrupts masked short.
-    while critical::with(|cs| fire_timer(cs, core::mem::take(&mut elapsed))) {}
+    // One timeout per critical section keeps the time with interrupts masked short.
+    while critical::with(|cs| expire_timeout(cs, core::mem::take(&mut elapsed))) {}
 }
 
-/// Advances time by `elapsed` ticks and fires one timer that is due. If there was none, finishes
-/// the tick and returns `false`.
-fn fire_timer(cs: Cs<'_>, elapsed: Ticks) -> bool {
+/// Advances time by `elapsed` ticks and ends one wait whose timeout has expired. If there was none,
+/// finishes the tick and returns `false`.
+fn expire_timeout(cs: Cs<'_>, elapsed: Ticks) -> bool {
     let now = now().wrapping_add(elapsed);
     NOW.store(now, Relaxed);
 
-    let base = FIRED.get(cs);
-    if let Some(task) = TIMERS.front(cs)
+    let base = EXPIRED.get(cs);
+    if let Some(task) = TIMEOUTS.front(cs)
         && task.deadline.get(cs).wrapping_sub(base) <= now.wrapping_sub(base)
     {
         end_wait(cs, task, Outcome::TimedOut);
         return true;
     }
 
-    FIRED.set(cs, now);
+    EXPIRED.set(cs, now);
     charge_time_slice(cs);
     reschedule(cs);
     false
@@ -282,7 +303,7 @@ fn fire_timer(cs: Cs<'_>, elapsed: Ticks) -> bool {
 /// same priority gets its turn, or if the scheduler is locked, as soon as it no longer is.
 fn charge_time_slice(cs: Cs<'_>) {
     let task = current(cs);
-    // If a switch is pending, the current task may not even be ready any more.
+    // If a switch is pending, the turn of this task is over already. It may not even be ready.
     if !ptr::eq(task, SWITCH.next.get(cs)) {
         return;
     }
@@ -308,7 +329,7 @@ pub(crate) fn set_time_slice(task: TaskRef, ticks: u16) {
 
 /// Lets the other ready tasks of the caller's priority run first.
 pub(crate) fn yield_now() -> Result<()> {
-    critical::with_mask(|cs, outer| {
+    critical::with_mask(|cs, outer| -> Result<()> {
         end_turn(cs, caller_may_wait(cs, outer)?);
         reschedule(cs);
         Ok(())
@@ -330,7 +351,7 @@ pub(crate) fn activate(cs: Cs<'_>, task: TaskRef, name: &'static str, priority: 
 }
 
 pub(crate) fn suspend(task: TaskRef) -> Result<()> {
-    critical::with_mask(|cs, outer| {
+    critical::with_mask(|cs, outer| -> Result<()> {
         check_active(cs, task)?;
         if ptr::eq(task, current(cs)) && !port::in_isr() {
             caller_may_wait(cs, outer)?;
@@ -453,21 +474,21 @@ pub(crate) fn audit(cs: Cs<'_>, tasks: &[TaskRef]) {
         ready.push(task);
     });
 
-    let mut timers = Vec::new();
+    let mut timeouts = Vec::new();
     let mut last = 0;
-    TIMERS.audit(cs, |task| {
+    TIMEOUTS.audit(cs, |task| {
         let remaining = task.deadline.get(cs).wrapping_sub(now());
-        assert!(remaining >= last, "timer queue is not sorted");
+        assert!(remaining >= last, "timeout queue is not sorted");
         last = remaining;
-        assert!(!matches!(task.state.get(cs), State::Dormant | State::Ready), "stray timer");
-        timers.push(task);
+        assert!(!matches!(task.state.get(cs), State::Dormant | State::Ready), "stray timeout");
+        timeouts.push(task);
     });
 
     for &task in tasks {
         let state = task.state.get(cs);
         assert_eq!(task.is_runnable(cs), contains(&ready, task), "ready queue is incomplete");
         if let State::Sleeping = state {
-            assert!(contains(&timers, task), "sleeping task without timer");
+            assert!(contains(&timeouts, task), "sleeping task without timeout");
         }
         match state.wait_queue() {
             Some(waiters) => {
@@ -515,7 +536,7 @@ pub(crate) fn reset(cs: Cs<'_>, first_tick: Ticks) {
     SWITCH.next.set(cs, &IDLE);
     SWITCH.locks.set(cs, 1);
     NOW.store(first_tick, Relaxed);
-    FIRED.set(cs, first_tick);
+    EXPIRED.set(cs, first_tick);
 }
 
 /// Takes `task` out of all queues, whatever it is doing.
@@ -539,6 +560,6 @@ pub(crate) fn release(cs: Cs<'_>, task: TaskRef) {
 
 /// Whether time passing can make a task ready.
 #[cfg(not(target_os = "none"))]
-pub(crate) fn has_timers(cs: Cs<'_>) -> bool {
-    TIMERS.front(cs).is_some()
+pub(crate) fn has_timeouts(cs: Cs<'_>) -> bool {
+    TIMEOUTS.front(cs).is_some()
 }
