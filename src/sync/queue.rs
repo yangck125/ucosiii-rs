@@ -176,10 +176,22 @@ impl<T, const N: usize> Queue<T, N> {
         self.len() == 0
     }
 
-    /// Index of the slot `offset` places behind that of the oldest message.
+    /// Returns whether there is no space for another message.
+    pub fn is_full(&self) -> bool {
+        self.len() == N
+    }
+
+    /// Returns how many messages fit into the queue, i.e. `N`.
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+
+    /// Index of the slot `offset` places behind that of the oldest message, for up to `N` places.
     #[inline]
     fn index(&self, cs: Cs<'_>, offset: usize) -> usize {
-        (usize::from(self.first.get(cs)) + offset) % N
+        let index = usize::from(self.first.get(cs)) + offset;
+        // Cortex-M0 cannot divide, but most often, the compiler does not need that here.
+        if N.is_power_of_two() || index < N { index % N } else { index - N }
     }
 
     /// There must be space.
@@ -204,6 +216,15 @@ impl<T, const N: usize> Queue<T, N> {
         self.len.set(cs, len);
         // SAFETY: `len` was not 0, so the slot was initialised. It no longer counts as such.
         Some(unsafe { message.assume_init() })
+    }
+}
+
+impl<T, const N: usize> fmt::Debug for Queue<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Queue")
+            .field("len", &self.len())
+            .field("capacity", &N)
+            .finish_non_exhaustive()
     }
 }
 
@@ -233,6 +254,13 @@ impl<T> fmt::Debug for SendError<T> {
 impl<T> fmt::Display for SendError<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "message not sent: {}", self.error)
+    }
+}
+
+#[cfg(feature = "defmt")]
+impl<T> defmt::Format for SendError<T> {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "SendError({})", self.error);
     }
 }
 

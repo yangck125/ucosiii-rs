@@ -27,7 +27,7 @@ pub const TIME_SLICE: u16 =
     setting(option_env!("UCOSIII_TIME_SLICE"), 10, 0, u16::MAX as u32) as u16;
 
 /// Lets urgent interrupts preempt the kernel itself. `UCOSIII_IRQ_CEILING`, default 0, meaning
-/// `None`.
+/// `None`. Not available for Cortex-M0, M0+ and M23, which can only mask all interrupts.
 ///
 /// With `None`, critical sections of the kernel mask all interrupts. With a value, they only mask
 /// interrupts whose NVIC priority register is numerically greater than or equal to it. The kernel
@@ -43,8 +43,8 @@ pub const TIME_SLICE: u16 =
 pub const IRQ_CEILING: Option<NonZeroU8> =
     NonZeroU8::new(setting(option_env!("UCOSIII_IRQ_CEILING"), 0, 0, u8::MAX as u32) as u8);
 
-/// Size in bytes of the area in front of every stack that catches overflows: 32, 64, 128, 256, or 0
-/// for none. `UCOSIII_STACK_GUARD`, default 32.
+/// Size in bytes of the area in front of every stack that catches overflows on Cortex-M3, M4 and M7:
+/// 32, 64, 128, 256, or 0 for none. `UCOSIII_STACK_GUARD`, default 32.
 ///
 /// While a task is running, the MPU does not let anything write to this area, so a stack that
 /// overflows causes a panic before other data gets overwritten. Without an MPU, the kernel only
@@ -58,9 +58,14 @@ pub const IRQ_CEILING: Option<NonZeroU8> =
 /// The kernel uses region 7 of the MPU for this. An application can use the others, but has to
 /// enable the MPU before it starts the kernel, and must not access its registers afterwards unless
 /// interrupts are masked.
+///
+/// For other processors, this is always 0, and the kernel does not use the MPU. Cortex-M33 and its
+/// successors check the stack pointer themselves, so that nothing can skip the end of the stack. On
+/// Cortex-M0, M0+ and M23, overflows are only noticed at the next context switch.
 #[doc(alias = "OS_CFG_TASK_STK_REDZONE_EN")]
 #[doc(alias = "OS_CFG_TASK_STK_REDZONE_DEPTH")]
 pub const STACK_GUARD: usize = match setting(option_env!("UCOSIII_STACK_GUARD"), 32, 0, 256) {
+    0 | 32 | 64 | 128 | 256 if cfg!(all(cortex_m, any(armv8m, not(mainline)))) => 0,
     size @ (0 | 32 | 64 | 128 | 256) => size as usize,
     _ => panic!("UCOSIII_STACK_GUARD must be 0, 32, 64, 128 or 256"),
 };

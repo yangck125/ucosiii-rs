@@ -3,41 +3,43 @@
 #![no_std]
 #![no_main]
 
-use core::{
-    arch::naked_asm,
-    array,
-    hint::black_box,
-    sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
-};
+use core::{arch::naked_asm, array, cell::Cell, hint::black_box};
 
-use cortex_m::Peripherals;
+use cortex_m::{Peripherals, asm};
 use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
-use qemu_tests::{Irq, Random, enable_fpu, succeed, timer};
+use embedded_hal::delay::DelayNs;
+use portable_atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
+use qemu_tests::{
+    CORE_CLOCK_HZ, INSTRUCTIONS_PER_SECOND, Irq, Random, SLOWDOWN, TIMER_CLOCK_HZ, duration,
+    enable_fpu, is_secure, succeed, timer,
+};
 use ucosiii::{
     Error,
     config::TICK_HZ,
     pool::{Pool, Pooled},
     sync::{EventFlags, Mutex, Queue, Semaphore, Until},
-    task::{self, Task, TaskState},
-    time::{delay, now},
+    task::{self, Task, TaskHandle, TaskState},
+    time::{Delay, delay, now},
     timer::Timer,
 };
 
-/// Unoptimised code takes about this many times longer, so the tests give it more time.
-const SLOWDOWN: u32 = if cfg!(debug_assertions) { 5 } else { 1 };
-
-/// Processor cycles per tick. One takes 40 ns, in which QEMU executes 40 instructions.
-const TICK_CYCLES: u32 = 150 * SLOWDOWN;
+/// Time between ticks, in instructions and in processor cycles.
+const TICK: u32 = 6000 * SLOWDOWN;
+const TICK_CYCLES: u32 = duration(TICK, CORE_CLOCK_HZ);
 
 /// For interrupts whose handlers call the kernel. More urgent than PendSV and SysTick.
 const IRQ_PRIORITY: u8 = 0x80;
+
+/// Enough for most tasks. The kernel needs much more if it is compiled without optimisation.
+const STACK_WORDS: usize = if cfg!(debug_assertions) { 512 } else { 256 };
 
 static MAIN: Task<1024> = Task::new();
 
 #[entry]
 fn main() -> ! {
     let peripherals = Peripherals::take().unwrap();
+    assert_eq!(is_secure(), cfg!(chip = "mps2_secure"));
     calls_before_start();
 
     let mut local = [0x600D_DA7A_u32; 32];
@@ -73,8 +75,10 @@ fn run_tests(lent: &'static mut [u32; 32]) {
     }
     run! {
         time_passes_at_the_right_speed
+        short_delays_keep_the_processor_busy
         interrupt_switches_to_woken_task
         nested_interrupts_switch_after_the_last
+        interrupts_can_revoke_a_switch
         critical_sections_nest
         tasks_can_end_and_respawn
         stack_usage_is_reported
@@ -88,6 +92,11 @@ fn run_tests(lent: &'static mut [u32; 32]) {
     succeed()
 }
 
+/// Converts processor cycles to the unit of the timer.
+fn timer_units(cycles: u32) -> u32 {
+    (u64::from(cycles) * u64::from(TIMER_CLOCK_HZ) / u64::from(CORE_CLOCK_HZ)) as u32
+}
+
 fn time_passes_at_the_right_speed() {
     /// Stays busy, because the clock of QEMU is wrong while the processor sleeps.
     fn busy_wait(ticks: u32) -> u32 {
@@ -98,18 +107,51 @@ fn time_passes_at_the_right_speed() {
 
     timer::start();
     let start = busy_wait(1);
-    let elapsed = busy_wait(1000) - start;
+    let elapsed = busy_wait(1000).wrapping_sub(start);
     // If the period was wrong by a single cycle, this would be off by 1000.
-    assert!(elapsed.abs_diff(1000 * TICK_CYCLES) < 100, "{elapsed}");
+    let expected = timer_units(1000 * TICK_CYCLES);
+    assert!(elapsed.abs_diff(expected) < timer_units(500), "{elapsed} instead of {expected}");
 
     let start = now();
     delay(1000).unwrap();
     assert_eq!(now() - start, 1000);
 }
 
+fn short_delays_keep_the_processor_busy() {
+    /// What it takes to begin and end a delay, at most.
+    const OVERHEAD: u32 = 1000 * SLOWDOWN;
+    static CHECKED: AtomicU32 = AtomicU32::new(0);
+
+    fn check(us: u32) {
+        let start = timer::now();
+        Delay.delay_us(us);
+        let elapsed = timer::now().wrapping_sub(start);
+        let cycles = u64::from(us) * u64::from(TICK_CYCLES * TICK_HZ) / 1_000_000;
+        let expected = timer_units(cycles as u32);
+        let limit = expected + duration(OVERHEAD, TIMER_CLOCK_HZ) + timer_units(2);
+        assert!((expected..=limit).contains(&elapsed), "{us} us: {elapsed}, not {expected}");
+        CHECKED.fetch_add(1, Relaxed);
+    }
+
+    let start = now();
+    for us in (0..1_000_000 / TICK_HZ).step_by(83) {
+        check(us);
+    }
+    assert!(now() - start < 10);
+
+    // Longer ones as well, where it is impossible to wait. No tick can occur in the meantime.
+    let long = 7_300_000 / TICK_HZ;
+    let start = now();
+    critical_section::with(|_| check(long));
+    Irq::A.enable(IRQ_PRIORITY, || check(7_300_000 / TICK_HZ));
+    Irq::A.trigger();
+    assert!(now() - start < 5);
+    assert_eq!(CHECKED.load(Relaxed), 13 + 2);
+}
+
 fn interrupt_switches_to_woken_task() {
     static WAKE: Semaphore = Semaphore::new(0);
-    static URGENT: Task<256> = Task::new();
+    static URGENT: Task<STACK_WORDS> = Task::new();
     static WOKEN: AtomicU32 = AtomicU32::new(0);
 
     let urgent = URGENT
@@ -136,7 +178,7 @@ fn interrupt_switches_to_woken_task() {
 
 fn nested_interrupts_switch_after_the_last() {
     static WAKE: Semaphore = Semaphore::new(0);
-    static URGENT: Task<256> = Task::new();
+    static URGENT: Task<STACK_WORDS> = Task::new();
     static WOKEN: AtomicBool = AtomicBool::new(false);
 
     URGENT
@@ -156,9 +198,69 @@ fn nested_interrupts_switch_after_the_last() {
     assert!(WOKEN.load(Relaxed));
 }
 
+/// An interrupt can occur at any instruction of the context switch. If it then suspends the task to
+/// which this leads, that one must not run.
+fn interrupts_can_revoke_a_switch() {
+    static WAKE: Semaphore = Semaphore::new(0);
+    static URGENT: Task<STACK_WORDS> = Task::new();
+    static HANDLE: critical_section::Mutex<Cell<Option<TaskHandle>>> =
+        critical_section::Mutex::new(Cell::new(None));
+    static SUSPENDED: AtomicBool = AtomicBool::new(false);
+    static WOKEN: AtomicU32 = AtomicU32::new(0);
+
+    let urgent = URGENT
+        .spawn("urgent", 5, || {
+            loop {
+                WAKE.wait().unwrap();
+                assert!(!SUSPENDED.load(Relaxed), "a suspended task is running");
+                WOKEN.fetch_add(1, Relaxed);
+            }
+        })
+        .unwrap();
+    critical_section::with(|cs| HANDLE.borrow(cs).set(Some(urgent)));
+    Irq::Timer.enable(IRQ_PRIORITY, || {
+        // Not again before the next round.
+        timer::interrupt_after(100_000_000);
+        let urgent = critical_section::with(|cs| HANDLE.borrow(cs).get()).unwrap();
+        urgent.suspend().unwrap();
+        SUSPENDED.store(true, Relaxed);
+    });
+
+    // How many instructions it takes to switch there and back.
+    let start = timer::now();
+    WAKE.signal().unwrap();
+    let elapsed = u64::from(timer::now().wrapping_sub(start));
+    let range = (elapsed * u64::from(INSTRUCTIONS_PER_SECOND) / u64::from(TIMER_CLOCK_HZ)) as u32;
+    WOKEN.store(0, Relaxed);
+
+    let mut random = Random(3);
+    let mut early = 0;
+    for i in 1..=5000 {
+        // Each round of this loop takes two instructions, so there may have to be one more. The
+        // compiler must not do the calculation later, as Cortex-M0 needs many instructions for that.
+        let rounds = black_box((2 * range - random.below(range)) / 2);
+        let one_more = black_box(random.below(2) == 0);
+        timer::interrupt_after(2 * range);
+        asm::delay(rounds);
+        if one_more {
+            asm::nop();
+        }
+        WAKE.signal().unwrap();
+        while !SUSPENDED.load(Relaxed) {}
+        early += i - WOKEN.load(Relaxed);
+        SUSPENDED.store(false, Relaxed);
+        urgent.resume().unwrap();
+        assert_eq!(WOKEN.load(Relaxed), i);
+    }
+    Irq::Timer.disable();
+    hprintln!("  interrupts before the task got to run: {} of 5000", early);
+    assert!((500..4500).contains(&early));
+    urgent.delete().unwrap();
+}
+
 fn critical_sections_nest() {
     static WAKE: Semaphore = Semaphore::new(0);
-    static URGENT: Task<256> = Task::new();
+    static URGENT: Task<STACK_WORDS> = Task::new();
     static WOKEN: AtomicBool = AtomicBool::new(false);
 
     URGENT
@@ -231,28 +333,55 @@ fn stack_usage_is_reported() {
 #[unsafe(naked)]
 extern "C" fn core_registers_survive(seed: u32, loops: u32) -> bool {
     naked_asm!(
-        "push   {{r4-r11, lr}}",
-        ".irp   n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14",
-        "add    r\\n, r0, #\\n",
+        // Few instructions of ARMv6-M can access the registers from r8 on.
+        "push   {{r4-r7, lr}}",
+        ".irp   n, 8, 9, 10, 11",
+        "mov    r2, r\\n",
+        "push   {{r2}}",
+        ".endr",
+        ".irp   n, 8, 9, 10, 11, 12, 14",
+        "mov    r2, r0",
+        "adds   r2, #\\n",
+        "mov    r\\n, r2",
+        ".endr",
+        ".irp   n, 2, 3, 4, 5, 6, 7",
+        "mov    r\\n, r0",
+        "adds   r\\n, #\\n",
         ".endr",
         // The flags have to survive as well, or else this ends early or never.
         "1:",
         "subs   r1, #1",
         "bne    1b",
-        ".irp   n, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14",
-        "sub    r\\n, r\\n, #\\n",
+        ".irp   n, 2, 3, 4, 5, 6, 7",
+        "subs   r\\n, #\\n",
         "cmp    r\\n, r0",
         "bne    2f",
         ".endr",
+        ".irp   n, 8, 9, 10, 11, 12, 14",
+        "mov    r2, r\\n",
+        "subs   r2, #\\n",
+        "cmp    r2, r0",
+        "bne    2f",
+        ".endr",
         "movs   r0, #1",
-        "pop    {{r4-r11, pc}}",
+        "b      3f",
         "2:",
         "movs   r0, #0",
-        "pop    {{r4-r11, pc}}",
+        "3:",
+        ".irp   n, 11, 10, 9, 8",
+        "pop    {{r2}}",
+        "mov    r\\n, r2",
+        ".endr",
+        "pop    {{r4-r7, pc}}",
     )
 }
 
+/// Architectures without an FPU do not have its instructions either.
+#[cfg(not(mainline))]
+use core_registers_survive as float_registers_survive;
+
 /// The same for s0 to s31.
+#[cfg(mainline)]
 #[unsafe(naked)]
 extern "C" fn float_registers_survive(seed: u32, loops: u32) -> bool {
     naked_asm!(
@@ -282,7 +411,7 @@ extern "C" fn float_registers_survive(seed: u32, loops: u32) -> bool {
 }
 
 fn registers_survive_preemption() {
-    static TASKS: [Task<256>; 4] = [const { Task::new() }; 4];
+    static TASKS: [Task<STACK_WORDS>; 4] = [const { Task::new() }; 4];
     static ROUNDS: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
     static HAS_FPU: AtomicBool = AtomicBool::new(false);
     static INTERRUPTS: AtomicU32 = AtomicU32::new(0);
@@ -311,12 +440,13 @@ fn registers_survive_preemption() {
     // The interrupt handler overwrites the registers as well.
     Irq::Timer.enable(IRQ_PRIORITY, || {
         let n = INTERRUPTS.fetch_add(1, Relaxed);
+        assert!(core_registers_survive(n << 8, 1));
         if HAS_FPU.load(Relaxed) {
             assert!(float_registers_survive(n << 8, 1));
         }
-        timer::interrupt_after(20 + n % 101);
+        timer::interrupt_after(800 + 40 * (n % 101));
     });
-    timer::interrupt_after(20);
+    timer::interrupt_after(800);
     delay(1000).unwrap();
     Irq::Timer.disable();
 
@@ -334,14 +464,14 @@ fn registers_survive_preemption() {
 /// waiting for is cancelled. In the end, the numbers must add up.
 fn nothing_gets_lost_under_load() {
     /// Average time between interrupts.
-    const PERIOD: u32 = 100 * SLOWDOWN;
+    const PERIOD: u32 = 4000 * SLOWDOWN;
     const TASKS: usize = 4;
     static ITEMS: [Semaphore; TASKS] = [const { Semaphore::new(0) }; TASKS];
     static PRODUCED: [AtomicU32; TASKS] = [const { AtomicU32::new(0) }; TASKS];
     static CONSUMED: Mutex<[u32; TASKS]> = Mutex::new([0; TASKS]);
     static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
     static CANCELLED: AtomicU32 = AtomicU32::new(0);
-    static CONSUMERS: [Task<256>; TASKS] = [const { Task::new() }; TASKS];
+    static CONSUMERS: [Task<STACK_WORDS>; TASKS] = [const { Task::new() }; TASKS];
 
     let consumers = array::from_fn::<_, TASKS, _>(|i| {
         CONSUMERS[i]
@@ -384,7 +514,7 @@ fn nothing_gets_lost_under_load() {
         timer::interrupt_after(PERIOD / 2 + random.below(PERIOD));
         RANDOM.store(random.0, Relaxed);
     });
-    timer::interrupt_after(20);
+    timer::interrupt_after(800);
     let mut random = Random(99);
     for _ in 0..3000 {
         let consumer = consumers[random.below(TASKS as u32) as usize];
@@ -418,13 +548,13 @@ fn nothing_gets_lost_under_load() {
 /// interrupts at irregular intervals may get in its way.
 fn data_is_handed_over() {
     /// Average time between interrupts.
-    const PERIOD: u32 = 100 * SLOWDOWN;
+    const PERIOD: u32 = 4000 * SLOWDOWN;
     type Packet = [u32; 8];
     static POOL: Pool<Packet, 3> = Pool::new([[0; 8]; 3]);
     static PACKETS: Queue<Pooled<Packet>, 2> = Queue::new();
     static NUMBERS: Queue<u32, 1> = Queue::new();
     static FLAGS: EventFlags = EventFlags::new(0);
-    static TASKS: [Task<256>; 4] = [const { Task::new() }; 4];
+    static TASKS: [Task<STACK_WORDS>; 4] = [const { Task::new() }; 4];
     static SENT: AtomicU32 = AtomicU32::new(0);
     static RECEIVED: AtomicU32 = AtomicU32::new(0);
     static BORROWED: AtomicU32 = AtomicU32::new(0);
@@ -503,7 +633,7 @@ fn data_is_handed_over() {
         timer::interrupt_after(PERIOD / 2 + random.below(PERIOD));
         RANDOM.store(random.0, Relaxed);
     });
-    timer::interrupt_after(20);
+    timer::interrupt_after(800);
     delay(5000).unwrap();
     Irq::Timer.disable();
     delay(100).unwrap();
@@ -520,7 +650,7 @@ fn data_is_handed_over() {
 
 fn timers_are_on_time() {
     const PERIOD: u32 = 3;
-    static SERVICE: Task<256> = Task::new();
+    static SERVICE: Task<STACK_WORDS> = Task::new();
     static FIRST: AtomicU32 = AtomicU32::new(0);
     static CALLS: AtomicU32 = AtomicU32::new(0);
     static PERIODIC: Timer = Timer::new(|| {
@@ -543,9 +673,9 @@ fn timers_are_on_time() {
             DUE.store(now() + delay, Relaxed);
             ONCE.start_once(delay);
         }
-        timer::interrupt_after(TICK_CYCLES + timer::now() % 100);
+        timer::interrupt_after(TICK + 40 * (timer::now() % 100));
     });
-    timer::interrupt_after(20);
+    timer::interrupt_after(800);
     critical_section::with(|_| {
         FIRST.store(now() + 1, Relaxed);
         PERIODIC.start_periodic(1, PERIOD);

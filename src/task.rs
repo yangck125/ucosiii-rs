@@ -16,7 +16,10 @@ use crate::{
     error::{Error, Result},
     kernel, port,
     tcb::{State, TaskRef, Tcb},
+    time::Ticks,
 };
+
+pub use crate::future::{block_on, block_on_timeout};
 
 /// Fills unused stack. Both halves are equal so that Thumb can compare with it directly.
 pub(crate) const STACK_PAINT: u32 = 0xA5A5_A5A5;
@@ -156,12 +159,10 @@ impl<const STACK_WORDS: usize> Task<STACK_WORDS> {
             return Err(Error::InIsr);
         }
         check_priority(priority)?;
-        if critical::with(|cs| self.tcb.in_use.replace(cs, true)) {
-            return Err(Error::InUse);
-        }
+        kernel::reserve(&self.tcb)?;
 
-        // SAFETY: `in_use` was not set, so there is no task, and setting it has reserved the
-        // memory for this call. The assertion above makes sure that everything fits.
+        // SAFETY: the line above has reserved the memory for this call, and the assertion makes
+        // sure that everything fits.
         unsafe {
             let end = self.stack.prepare(&self.tcb);
             let align = align_of::<F>().max(8);
@@ -175,6 +176,12 @@ impl<const STACK_WORDS: usize> Task<STACK_WORDS> {
         }
         critical::with(|cs| kernel::activate(cs, &self.tcb, name, priority));
         Ok(TaskHandle(&self.tcb))
+    }
+}
+
+impl<const STACK_WORDS: usize> fmt::Debug for Task<STACK_WORDS> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Task").field("stack_words", &STACK_WORDS).finish_non_exhaustive()
     }
 }
 
@@ -231,12 +238,21 @@ impl TaskHandle {
     /// Returns what the task is doing.
     pub fn state(&self) -> TaskState {
         critical::with(|cs| match self.0.state.get(cs) {
-            State::Dormant => TaskState::Dormant,
+            State::Vacant | State::Dormant => TaskState::Dormant,
             _ if self.0.suspended.get(cs) > 0 => TaskState::Suspended,
             State::Ready => TaskState::Ready,
             State::Sleeping => TaskState::Delayed,
-            State::WaitingForMutex(_) | State::Waiting(_) => TaskState::Waiting,
+            _ => TaskState::Waiting,
         })
+    }
+
+    /// Ends the task's [`wait_signal`], or lets the next one succeed.
+    ///
+    /// Every task has a semaphore of its own, which this increments. If only a single task is to
+    /// wait for something, this saves a [`Semaphore`](crate::sync::Semaphore), and time.
+    #[doc(alias = "OSTaskSemPost")]
+    pub fn signal(&self) -> Result<()> {
+        kernel::signal(self.0)
     }
 
     /// Keeps the task from running until it is [resumed](Self::resume) as many times as it was
@@ -341,9 +357,17 @@ impl fmt::Debug for TaskHandle {
     }
 }
 
+#[cfg(feature = "defmt")]
+impl defmt::Format for TaskHandle {
+    fn format(&self, f: defmt::Formatter<'_>) {
+        defmt::write!(f, "TaskHandle({})", self.name());
+    }
+}
+
 /// What a task is doing, see [`TaskHandle::state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[non_exhaustive]
 pub enum TaskState {
     /// It has finished or was deleted.
     Dormant,
@@ -351,7 +375,7 @@ pub enum TaskState {
     Ready,
     /// It is in a [`delay`](crate::time::delay).
     Delayed,
-    /// It is waiting for a semaphore, a mutex or another kernel object.
+    /// It is waiting for a kernel object, a signal or a future.
     Waiting,
     /// It is suspended, whatever else it is doing.
     Suspended,
@@ -367,4 +391,40 @@ pub fn current() -> Option<TaskHandle> {
 #[doc(alias = "OSSchedRoundRobinYield")]
 pub fn yield_now() -> Result<()> {
     kernel::yield_now()
+}
+
+/// Waits until somebody [signals](TaskHandle::signal) the calling task.
+///
+/// Signals are counted, so each of them ends one wait, no matter when it happens.
+///
+/// ```no_run
+/// use ucosiii::task::{self, Task};
+///
+/// static RECEIVER: Task<256> = Task::new();
+///
+/// fn receiver() -> ucosiii::Result<()> {
+///     loop {
+///         task::wait_signal()?;
+///         // read what has been received
+///     }
+/// }
+///
+/// let task = RECEIVER.spawn("receiver", 5, receiver).unwrap();
+/// // Usually in an interrupt handler:
+/// task.signal().unwrap();
+/// ```
+#[doc(alias = "OSTaskSemPend")]
+pub fn wait_signal() -> Result<()> {
+    kernel::wait_signal(None)
+}
+
+/// Like [`wait_signal`], but waits for at most `ticks`. With 0, this is [`try_wait_signal`].
+pub fn wait_signal_timeout(ticks: Ticks) -> Result<()> {
+    kernel::wait_signal(Some(ticks))
+}
+
+/// Like [`wait_signal`], but returns [`Error::WouldBlock`] if there has not been any signal.
+#[doc(alias = "OSTaskSemSet")]
+pub fn try_wait_signal() -> Result<()> {
+    kernel::wait_signal(Some(0))
 }

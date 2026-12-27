@@ -12,6 +12,7 @@ test = false
 doctest = false
 
 [dependencies]
+# In a project of your own: ucosiii-rs = { version = "0.5", features = ["defmt"] }
 ucosiii-rs = { path = "../..", features = ["defmt"] }
 
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }

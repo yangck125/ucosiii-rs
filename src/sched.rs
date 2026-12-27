@@ -5,6 +5,7 @@ use core::marker::PhantomData;
 use crate::{error::Result, kernel};
 
 /// Keeps the scheduler from switching to another task until it is dropped.
+#[derive(Debug)]
 #[must_use = "the scheduler is unlocked as soon as the guard is dropped"]
 pub struct SchedulerLock {
     /// The task that locked the scheduler has to unlock it.

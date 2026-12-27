@@ -1,6 +1,6 @@
 [package]
 name = "qemu-tests"
-description = "Tests and benchmarks that run on emulated microcontrollers"
+description = "Tests and benchmarks that run on microcontrollers, most of them emulated"
 version = "0.0.0"
 edition = "2024"
 publish = false
@@ -23,7 +23,7 @@ name = "irq_ceiling"
 harness = false
 
 [[test]]
-name = "restart"
+name = "misuse"
 harness = false
 
 [[bench]]
@@ -39,9 +39,12 @@ default = ["fault-handler"]
 fault-handler = ["ucosiii-rs/fault-handler"]
 
 [dependencies]
-ucosiii-rs = { path = "..", default-features = false, features = ["systick"] }
+ucosiii-rs = { path = "..", default-features = false, features = ["systick", "embedded-hal"] }
 
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"
 cortex-m-semihosting = "0.6"
 critical-section = "1"
+embedded-hal = "1"
+# Cortex-M0 lacks some atomic operations.
+portable-atomic = { version = "1", default-features = false, features = ["critical-section"] }

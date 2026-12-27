@@ -13,7 +13,7 @@ use stm32_metapac::{
 use stm32f401_examples::CORE_CLOCK_HZ;
 use ucosiii::{
     task::Task,
-    time::{delay, ms, secs},
+    time::{delay, delay_until, ms, now, secs},
 };
 
 static BLINK: Task<256> = Task::new();
@@ -38,9 +38,12 @@ fn blink() -> ucosiii::Result<()> {
 }
 
 fn heartbeat() -> ucosiii::Result<()> {
+    let mut next = now();
     loop {
         info!("still alive");
-        delay(secs(1))?;
+        // Unlike with `delay`, it does not matter how long this has taken.
+        next = next.wrapping_add(secs(1));
+        delay_until(next)?;
     }
 }
 

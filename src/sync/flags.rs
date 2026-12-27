@@ -1,3 +1,5 @@
+use core::fmt;
+
 use crate::{
     critical::{self, Cs, CsCell},
     error::Result,
@@ -45,6 +47,7 @@ struct Request {
 
 /// The state of an [`EventFlags`] that a task waits for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Until {
     mask: u32,
     /// All ones if the flags have to be clear, or 0 if they have to be set.
@@ -177,5 +180,14 @@ impl EventFlags {
             Ok(true)
         })?;
         Ok(request.met_by.into_inner())
+    }
+}
+
+impl fmt::Debug for EventFlags {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let flags = self.get();
+        f.debug_struct("EventFlags")
+            .field("flags", &format_args!("{flags:#b}"))
+            .finish_non_exhaustive()
     }
 }

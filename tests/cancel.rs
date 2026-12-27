@@ -1,8 +1,11 @@
 //! Cancelling what a task is waiting for.
 
-use std::sync::{
-    Arc, Mutex as StdMutex,
-    atomic::{AtomicU32, Ordering::Relaxed},
+use std::{
+    future,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
 };
 
 use ucosiii::{
@@ -11,7 +14,7 @@ use ucosiii::{
     sched, sim,
     sync::{EventFlags, Mutex, Queue, Semaphore, Until},
     task::{self, Task, TaskState},
-    time::{delay, now},
+    time::{delay, delay_until, now},
     timer::{self, Timer},
 };
 
@@ -30,8 +33,13 @@ fn every_wait_can_be_cancelled() {
     static TASK: Task<256> = Task::new();
     static RESULT: StdMutex<Option<Result<()>>> = StdMutex::new(None);
 
-    let waits: [fn() -> Result<()>; 13] = [
+    let waits: [fn() -> Result<()>; 18] = [
         || delay(100),
+        || delay_until(now() + 100),
+        task::wait_signal,
+        || task::wait_signal_timeout(100),
+        || task::block_on(future::pending()),
+        || task::block_on_timeout(future::pending(), 100),
         || NEVER.wait(),
         || NEVER.wait_timeout(100),
         || LOCKED.lock().map(drop),

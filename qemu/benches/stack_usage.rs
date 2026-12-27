@@ -6,11 +6,11 @@
 use cortex_m::Peripherals;
 use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
-use qemu_tests::succeed;
+use qemu_tests::{CORE_CLOCK_HZ, succeed};
 use ucosiii::{
     pool::Pool,
     sync::{EventFlags, Mutex, Queue, Semaphore, Until},
-    task::Task,
+    task::{self, Task},
     time::delay,
     timer::{self, Timer},
 };
@@ -36,6 +36,7 @@ fn measure<R: 'static>(name: &'static str, entry: fn() -> R) {
 fn bench() {
     measure("nothing", || {});
     measure("delay", || delay(1));
+    measure("task::wait_signal_timeout", || task::wait_signal_timeout(1));
     measure("semaphore wait_timeout", || NEVER.wait_timeout(1));
     measure("mutex lock + unlock", || MUTEX.lock().map(drop));
     measure("queue recv_timeout", || EMPTY.recv_timeout(1));
@@ -52,5 +53,5 @@ fn bench() {
 fn main() -> ! {
     let peripherals = Peripherals::take().unwrap();
     BENCH.spawn("bench", 10, bench).unwrap();
-    ucosiii::start(peripherals.SYST, 1_000_000)
+    ucosiii::start(peripherals.SYST, CORE_CLOCK_HZ)
 }

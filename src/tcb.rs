@@ -45,17 +45,23 @@ pub(crate) type WaitQueue = List<Queued>;
 
 /// What a task is doing. Suspension is independent of this and counted in [`Tcb::suspended`].
 ///
-/// `repr(u8)` makes `Dormant` all zeros. Without that, a `static` `Task` would be placed in
-/// `.data` and its whole stack would take up flash.
+/// `repr(u8)` makes `Vacant` all zeros. Without that, a `static` `Task` would be placed in `.data`
+/// and its whole stack would take up flash.
 #[derive(Clone, Copy)]
 #[repr(u8)]
 pub(crate) enum State {
-    /// Not spawned yet, finished, or deleted.
+    /// Not spawned yet, or finished. The storage is free.
+    Vacant,
+    /// Being spawned, or stopped without having finished by itself. The storage is in use.
     Dormant,
     /// Able to run.
     Ready,
     /// Waiting for time to pass.
     Sleeping,
+    /// Waiting for a signal to the task itself.
+    WaitingForSignal,
+    /// Waiting for a future to make progress.
+    WaitingForWaker,
     /// Waiting for a mutex.
     WaitingForMutex(&'static RawMutex),
     /// Waiting for any other object, in the queue given.
@@ -69,9 +75,25 @@ impl State {
         match self {
             State::WaitingForMutex(mutex) => Some(&mutex.waiters),
             State::Waiting(waiters) => Some(waiters),
-            State::Dormant | State::Ready | State::Sleeping => None,
+            _ => None,
         }
     }
+
+    /// Whether there is a task at all.
+    #[inline]
+    pub fn is_active(self) -> bool {
+        !matches!(self, State::Vacant | State::Dormant)
+    }
+}
+
+/// Whether the future that a task is running has been woken while the task was not waiting for that.
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub(crate) enum Wake {
+    /// The task is not running a future.
+    Irrelevant,
+    No,
+    Yes,
 }
 
 /// How a wait ended.
@@ -110,6 +132,8 @@ pub(crate) struct Tcb {
 
     pub time_slice: CsCell<u16>,
     pub slice_left: CsCell<u16>,
+    /// How many signals to the task it has not waited for yet.
+    pub signals: CsCell<u16>,
 
     /// Effective priority: `base_priority`, or a more urgent one inherited through a mutex.
     pub priority: CsCell<u8>,
@@ -118,8 +142,7 @@ pub(crate) struct Tcb {
     pub suspended: CsCell<u8>,
     /// Whether the next wait is to be cancelled.
     pub cancelled: CsCell<bool>,
-    /// Whether a task occupies the storage. Outlives the task if it did not finish by itself.
-    pub in_use: CsCell<bool>,
+    pub wake: CsCell<Wake>,
     /// An [`Outcome`]. Atomic because the task reads its own without taking the kernel lock.
     outcome: AtomicU8,
 }
@@ -132,17 +155,18 @@ impl Tcb {
             queued: Link::new(),
             timed: Link::new(),
             deadline: CsCell::new(0),
-            state: CsCell::new(State::Dormant),
+            state: CsCell::new(State::Vacant),
             lent: AtomicPtr::new(ptr::null_mut()),
             owned: CsCell::new(None),
             name: CsCell::new(None),
             time_slice: CsCell::new(0),
             slice_left: CsCell::new(0),
+            signals: CsCell::new(0),
             priority: CsCell::new(0),
             base_priority: CsCell::new(0),
             suspended: CsCell::new(0),
             cancelled: CsCell::new(false),
-            in_use: CsCell::new(false),
+            wake: CsCell::new(Wake::Irrelevant),
             outcome: AtomicU8::new(Outcome::Pending as u8),
         }
     }

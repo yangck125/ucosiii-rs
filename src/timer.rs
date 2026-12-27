@@ -16,6 +16,8 @@
 //! GIVE_UP.start_once(ms(500));
 //! ```
 
+use core::fmt;
+
 use crate::{
     critical::{self, Cs, CsCell},
     error::{Error, Result},
@@ -132,6 +134,12 @@ impl Timer {
     fn schedule(&'static self, cs: Cs<'_>, base: Ticks, offset: Ticks) {
         self.deadline.set(cs, base.wrapping_add(offset));
         RUNNING.insert_sorted(cs, self, |other| offset < other.deadline.get(cs).wrapping_sub(base));
+    }
+}
+
+impl fmt::Debug for Timer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Timer").field("remaining", &self.remaining()).finish_non_exhaustive()
     }
 }
 

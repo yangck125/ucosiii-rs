@@ -2,6 +2,7 @@
 
 use core::{
     cell::UnsafeCell,
+    fmt,
     marker::PhantomData,
     ops::{Deref, DerefMut},
     ptr,
@@ -154,6 +155,12 @@ impl<T: ?Sized> Mutex<T> {
     }
 }
 
+impl<T: ?Sized> fmt::Debug for Mutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Mutex").field("owner", &self.owner()).finish_non_exhaustive()
+    }
+}
+
 /// Gives access to the data of a [`Mutex`], and unlocks it when dropped.
 #[must_use = "the mutex is unlocked as soon as the guard is dropped"]
 pub struct MutexGuard<T: ?Sized + 'static> {
@@ -187,6 +194,8 @@ impl<T: ?Sized> Drop for MutexGuard<T> {
         self.mutex.raw.unlock();
     }
 }
+
+format_like_target!(MutexGuard<Sized>);
 
 /// A [`Mutex`] that its owner can lock repeatedly.
 ///
@@ -248,6 +257,12 @@ impl<T: ?Sized> ReentrantMutex<T> {
     }
 }
 
+impl<T: ?Sized> fmt::Debug for ReentrantMutex<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReentrantMutex").field("owner", &self.owner()).finish_non_exhaustive()
+    }
+}
+
 /// Gives shared access to the data of a [`ReentrantMutex`]. Dropping the last guard unlocks it.
 #[must_use = "the mutex may be unlocked as soon as the guard is dropped"]
 pub struct ReentrantMutexGuard<T: ?Sized + 'static> {
@@ -276,3 +291,5 @@ impl<T: ?Sized> Drop for ReentrantMutexGuard<T> {
         }
     }
 }
+
+format_like_target!(ReentrantMutexGuard<Sized>);

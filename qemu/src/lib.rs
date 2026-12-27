@@ -1,4 +1,5 @@
-//! Support for programs that run in QEMU: interrupts, a clock, and how to report the result.
+//! Support for programs that test the kernel on a processor, which is usually emulated by QEMU:
+//! interrupts, a clock, and how to report the result.
 
 #![no_std]
 
@@ -19,6 +20,7 @@ use cortex_m_semihosting::{
     hprintln,
 };
 use critical_section::Mutex;
+use ucosiii::config::STACK_GUARD;
 
 /// Ends the program and reports that the test has passed.
 pub fn succeed() -> ! {
@@ -77,7 +79,30 @@ unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
     panic!("fault at {:#010x}", frame.pc());
 }
 
-/// Interrupts of the emulated chips.
+#[cfg_attr(chip = "nrf51", path = "chip/nrf51.rs")]
+#[cfg_attr(any(chip = "stm32f401", chip = "stm32f405"), path = "chip/stm32f4.rs")]
+#[cfg_attr(not(any(chip = "nrf51", chip = "stm32f401", chip = "stm32f405")), path = "chip/mps2.rs")]
+mod chip;
+#[cfg(chip = "mps2_nonsecure")]
+mod nonsecure;
+
+pub use chip::{CORE_CLOCK_HZ, TIMER_CLOCK_HZ};
+
+/// How many instructions the processor executes per second. In QEMU, each takes one nanosecond, no
+/// matter what clocks the board has. For a real processor, this is a rough estimate.
+pub const INSTRUCTIONS_PER_SECOND: u32 =
+    if cfg!(chip = "stm32f401") { 10_000_000 } else { 1_000_000_000 };
+
+/// Returns how often a clock ticks while the processor executes this many instructions.
+pub const fn duration(instructions: u32, clock_hz: u32) -> u32 {
+    (instructions as u64 * clock_hz as u64 / INSTRUCTIONS_PER_SECOND as u64) as u32
+}
+
+/// How many times longer the kernel takes, in comparison to optimised code for ARMv7-M.
+pub const SLOWDOWN: u32 =
+    if cfg!(debug_assertions) { 5 } else { 1 } * if cfg!(mainline) { 1 } else { 2 };
+
+/// Interrupts of the chip.
 #[derive(Clone, Copy)]
 pub enum Irq {
     /// Only occurs when triggered by software, like `B` and `C`.
@@ -88,12 +113,10 @@ pub enum Irq {
     Timer,
 }
 
-const IRQ_NUMBERS: [u16; 4] = [20, 21, 22, 8];
-
-// SAFETY: these exist on all the machines.
+// SAFETY: these exist.
 unsafe impl InterruptNumber for Irq {
     fn number(self) -> u16 {
-        IRQ_NUMBERS[self as usize]
+        chip::IRQ_NUMBERS[self as usize]
     }
 }
 
@@ -127,47 +150,30 @@ impl Irq {
 
 #[exception]
 unsafe fn DefaultHandler(number: i16) {
-    let Some(index) = IRQ_NUMBERS.iter().position(|&n| n as i16 == number) else {
+    let Some(index) = chip::IRQ_NUMBERS.iter().position(|&n| n as i16 == number) else {
         panic!("unexpected interrupt {number}");
     };
     critical_section::with(|cs| HANDLERS[index].borrow(cs).get())();
 }
 
-/// Timers of the MPS2 boards. They run at 25 MHz, like the processor, which means that they count
-/// once every 40 instructions.
+/// Two timers of the chip.
 pub mod timer {
-    use core::ptr;
+    use crate::{TIMER_CLOCK_HZ, chip, duration};
 
-    /// Registers of TIMER0, which raises interrupts, and TIMER1, which serves as a clock.
-    const TIMERS: [*mut u32; 2] = [0x4000_0000 as _, 0x4000_1000 as _];
-    const CONTROL: usize = 0;
-    const VALUE: usize = 1;
-    const RELOAD: usize = 2;
-    const INTERRUPT_CLEAR: usize = 3;
-
-    fn write(timer: usize, register: usize, value: u32) {
-        // SAFETY: these registers exist, and none of them affects memory.
-        unsafe { ptr::write_volatile(TIMERS[timer].add(register), value) }
-    }
-
-    /// Starts the clock.
+    /// Prepares both.
     pub fn start() {
-        write(1, RELOAD, u32::MAX);
-        write(1, CONTROL, 1);
+        chip::start_clock();
     }
 
-    /// Returns the time since [`start`].
+    /// Returns the time since [`start`], in units of 1 / [`TIMER_CLOCK_HZ`] seconds.
     pub fn now() -> u32 {
-        // SAFETY: as above.
-        !unsafe { ptr::read_volatile(TIMERS[1].add(VALUE)) }
+        chip::clock()
     }
 
-    /// Raises [`Irq::Timer`](super::Irq::Timer) after the given time. Its handler has to call
-    /// this again.
-    pub fn interrupt_after(time: u32) {
-        write(0, INTERRUPT_CLEAR, 1);
-        write(0, RELOAD, time);
-        write(0, CONTROL, 1 | 1 << 3);
+    /// Raises [`Irq::Timer`](super::Irq::Timer) after the processor has executed about this many
+    /// instructions. The handler has to call this again.
+    pub fn interrupt_after(instructions: u32) {
+        chip::interrupt_after(duration(instructions, TIMER_CLOCK_HZ).max(4));
         cortex_m::asm::dsb();
     }
 }
@@ -178,6 +184,12 @@ pub fn has_mpu() -> bool {
     unsafe { (*MPU::PTR)._type.read() != 0 }
 }
 
+/// Whether the processor notices at once if the stack of a task overflows. Otherwise, or if something
+/// skips the area that the MPU protects, the next context switch does.
+pub fn stacks_are_protected() -> bool {
+    cfg!(all(mainline, armv8m)) || has_mpu() && STACK_GUARD != 0
+}
+
 /// Makes the FPU usable, no matter whether the ABI of the target involves it. Returns `false` if
 /// the processor does not have one.
 pub fn enable_fpu() -> bool {
@@ -185,7 +197,8 @@ pub fn enable_fpu() -> bool {
     const CPACR: *mut u32 = 0xE000_ED88_u32 as _;
     // SAFETY: the first register can always be read. The kernel supports use of the FPU.
     unsafe {
-        if MVFR0.read_volatile() == 0 {
+        // The kernel for Cortex-M23 also runs on a Cortex-M33, but not if that uses its FPU.
+        if !cfg!(mainline) || MVFR0.read_volatile() == 0 {
             return false;
         }
         CPACR.write_volatile(CPACR.read_volatile() | 0xF << 20);
@@ -193,6 +206,19 @@ pub fn enable_fpu() -> bool {
     asm::dsb();
     asm::isb();
     true
+}
+
+/// Whether the program runs in the secure state of a chip with TrustZone.
+pub fn is_secure() -> bool {
+    #[cfg(armv8m)]
+    {
+        let attributes: u32;
+        // SAFETY: only looks up the attributes of the address at which it is itself.
+        unsafe { core::arch::asm!("mov {0}, pc", "tt {0}, {0}", out(reg) attributes) };
+        attributes & 1 << 22 != 0
+    }
+    #[cfg(not(armv8m))]
+    false
 }
 
 /// A sequence of pseudorandom numbers (xorshift).

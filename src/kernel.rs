@@ -11,8 +11,8 @@
 //! 4. The effective priority of a task is the most urgent among its base priority and the
 //!    effective priorities of the tasks waiting for mutexes it owns.
 //! 5. `SWITCH.next` is the most urgent ready task, or idle if there is none. While the scheduler
-//!    is locked it is the current task. Only [`tick`] lets this lag behind until it has dealt with
-//!    all timeouts, which goes unnoticed because no task can run before it returns.
+//!    is locked it is the current task. Only [`advance`] lets this lag behind until it has dealt
+//!    with all timeouts, which goes unnoticed because no task can run before it returns.
 
 use core::{
     ptr,
@@ -27,7 +27,7 @@ use crate::{
     port::{self, Mask},
     ready::ReadyQueue,
     sync::RawMutex,
-    tcb::{Outcome, State, TaskRef, Tcb, Timed, WaitQueue},
+    tcb::{Outcome, State, TaskRef, Tcb, Timed, WaitQueue, Wake},
     time::Ticks,
 };
 
@@ -54,7 +54,7 @@ static TIMEOUTS: List<Timed> = List::new();
 
 /// The current tick.
 static NOW: AtomicU32 = AtomicU32::new(0);
-/// All timeouts up to this tick have expired. Lags behind `NOW` only within `tick`.
+/// All timeouts up to this tick have expired. Lags behind `NOW` only within `advance`.
 static EXPIRED: CsCell<Ticks> = CsCell::new(0);
 
 /// Begins scheduling. The caller becomes the idle task.
@@ -89,19 +89,21 @@ pub(crate) fn reschedule(cs: Cs<'_>) {
 // ---- State changes ----
 
 /// Moves `task` from one state to another, and with it from the queues of the old state to those
-/// of the new one. Nothing else changes the state of a task.
+/// of the new one. Nothing else changes what a task is doing.
 ///
 /// Each caller knows at least one of the states, which leaves little of this after inlining.
 #[inline(always)]
 fn transition(cs: Cs<'_>, task: TaskRef, from: State, to: State) {
     match from {
-        State::Dormant => {}
+        State::Vacant | State::Dormant => {}
         State::Ready => {
             if task.suspended.get(cs) == 0 {
                 READY.remove(cs, task);
             }
         }
-        State::Sleeping => TIMEOUTS.remove(cs, task),
+        State::Sleeping | State::WaitingForSignal | State::WaitingForWaker => {
+            TIMEOUTS.remove(cs, task);
+        }
         State::WaitingForMutex(RawMutex { waiters, .. }) | State::Waiting(waiters) => {
             waiters.remove(cs, task);
             TIMEOUTS.remove(cs, task);
@@ -109,7 +111,6 @@ fn transition(cs: Cs<'_>, task: TaskRef, from: State, to: State) {
     }
     task.state.set(cs, to);
     match to {
-        State::Dormant | State::Sleeping => {}
         State::Ready => {
             if task.suspended.get(cs) == 0 {
                 make_runnable(cs, task);
@@ -118,6 +119,7 @@ fn transition(cs: Cs<'_>, task: TaskRef, from: State, to: State) {
         State::WaitingForMutex(RawMutex { waiters, .. }) | State::Waiting(waiters) => {
             enqueue_waiter(cs, waiters, task);
         }
+        _ => {}
     }
     // The owner of a mutex inherits from its waiters, one of which has just left or joined.
     if let State::WaitingForMutex(mutex) = from {
@@ -287,17 +289,68 @@ pub(crate) fn cancel_wait(task: TaskRef) -> Result<()> {
     })
 }
 
+// ---- What only concerns a single task ----
+
+/// Ends the wait of `task` for a signal, or lets its next one succeed.
+pub(crate) fn signal(task: TaskRef) -> Result<()> {
+    critical::with(|cs| {
+        check_active(cs, task)?;
+        if let State::WaitingForSignal = task.state.get(cs) {
+            end_wait(cs, task, Outcome::Done);
+            reschedule(cs);
+        } else {
+            let signals = task.signals.get(cs).checked_add(1).ok_or(Error::Overflow)?;
+            task.signals.set(cs, signals);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn wait_signal(timeout: Option<Ticks>) -> Result<()> {
+    wait(State::WaitingForSignal, timeout, |cs| {
+        // These would be the signals of the task that was interrupted.
+        if port::in_isr() {
+            return Err(Error::InIsr);
+        }
+        let task = current(cs);
+        let signals = task.signals.get(cs);
+        if signals > 0 {
+            task.signals.set(cs, signals - 1);
+        }
+        Ok(signals > 0)
+    })
+}
+
+/// Tells `task` that the future it is running can make progress.
+pub(crate) fn wake(task: TaskRef) {
+    critical::with(|cs| {
+        if let State::WaitingForWaker = task.state.get(cs) {
+            end_wait(cs, task, Outcome::Done);
+            reschedule(cs);
+        } else if let Wake::No = task.wake.get(cs) {
+            task.wake.set(cs, Wake::Yes);
+        }
+    });
+}
+
+/// Waits for a [`wake`], unless there has been one since the last call.
+pub(crate) fn wait_for_waker(timeout: Option<Ticks>) -> Result<()> {
+    wait(State::WaitingForWaker, timeout, |cs| {
+        Ok(matches!(current(cs).wake.replace(cs, Wake::No), Wake::Yes))
+    })
+}
+
 // ---- Time ----
 
-/// Advances time by one tick. To be called from an interrupt handler.
-pub(crate) fn tick() {
-    let mut elapsed = 1;
+/// Advances time by `ticks`. No task must be able to run before this returns.
+pub(crate) fn advance(ticks: Ticks) {
+    let mut elapsed = ticks;
     // One timeout per critical section keeps the time with interrupts masked short.
     while critical::with(|cs| expire_timeout(cs, core::mem::take(&mut elapsed))) {}
 }
 
 /// Advances time by `elapsed` ticks and ends one wait whose timeout has expired. If there was none,
-/// finishes the tick and returns `false`.
+/// does the rest of the work and returns `false`.
 fn expire_timeout(cs: Cs<'_>, elapsed: Ticks) -> bool {
     let now = now().wrapping_add(elapsed);
     NOW.store(now, Relaxed);
@@ -314,6 +367,15 @@ fn expire_timeout(cs: Cs<'_>, elapsed: Ticks) -> bool {
     charge_time_slice(cs);
     reschedule(cs);
     false
+}
+
+/// Returns the time until the first timeout expires.
+pub(crate) fn until_next_timeout() -> Option<Ticks> {
+    critical::with(|cs| {
+        let base = EXPIRED.get(cs);
+        let first = TIMEOUTS.front(cs)?.deadline.get(cs).wrapping_sub(base);
+        Some(first.saturating_sub(now().wrapping_sub(base)))
+    })
 }
 
 /// Charges the running task for one tick. When its time slice is used up, the next task of the
@@ -357,13 +419,24 @@ pub(crate) fn yield_now() -> Result<()> {
 
 // ---- Task control ----
 
+/// Occupies the storage of `task`, so that only the caller can prepare and [`activate`] it.
+pub(crate) fn reserve(task: TaskRef) -> Result<()> {
+    critical::with(|cs| {
+        let State::Vacant = task.state.get(cs) else { return Err(Error::InUse) };
+        task.state.set(cs, State::Dormant);
+        Ok(())
+    })
+}
+
 /// Makes a task whose stack is prepared ready for the first time.
 pub(crate) fn activate(cs: Cs<'_>, task: TaskRef, name: &'static str, priority: u8) {
     task.name.set(cs, Some(name));
     task.base_priority.set(cs, priority);
     task.priority.set(cs, priority);
     task.time_slice.set(cs, TIME_SLICE);
+    task.signals.set(cs, 0);
     task.cancelled.set(cs, false);
+    task.wake.set(cs, Wake::Irrelevant);
     transition(cs, task, State::Dormant, State::Ready);
     reschedule(cs);
 }
@@ -426,7 +499,7 @@ pub(crate) fn delete(task: TaskRef) -> Result<()> {
         if ptr::eq(task, current(cs)) {
             caller_may_wait(cs, outer)?;
         }
-        retire(cs, task);
+        retire(cs, task, State::Dormant);
         Ok(())
     })?;
     // If the caller deleted itself, it stops here.
@@ -441,27 +514,22 @@ pub(crate) fn exit() -> ! {
         // A scheduler lock leaked by the task must not outlive it.
         SWITCH.locks.set(cs, 0);
         // A leaked mutex guard keeps its mutex locked, and the owner must remain identifiable.
-        if task.owned.get(cs).is_none() {
-            task.in_use.set(cs, false);
-        }
-        retire(cs, task);
+        let leaked = task.owned.get(cs).is_some();
+        retire(cs, task, if leaked { State::Dormant } else { State::Vacant });
     });
     loop {
         port::barrier();
     }
 }
 
-fn retire(cs: Cs<'_>, task: TaskRef) {
-    transition(cs, task, task.state.get(cs), State::Dormant);
+fn retire(cs: Cs<'_>, task: TaskRef, to: State) {
+    transition(cs, task, task.state.get(cs), to);
     task.suspended.set(cs, 0);
     reschedule(cs);
 }
 
 fn check_active(cs: Cs<'_>, task: TaskRef) -> Result<()> {
-    match task.state.get(cs) {
-        State::Dormant => Err(Error::NotActive),
-        _ => Ok(()),
-    }
+    if task.state.get(cs).is_active() { Ok(()) } else { Err(Error::NotActive) }
 }
 
 // ---- Scheduler lock ----
@@ -509,7 +577,8 @@ pub(crate) fn audit(cs: Cs<'_>, tasks: &[TaskRef]) {
         let remaining = task.deadline.get(cs).wrapping_sub(now());
         assert!(remaining >= last, "timeout queue is not sorted");
         last = remaining;
-        assert!(!matches!(task.state.get(cs), State::Dormant | State::Ready), "stray timeout");
+        let state = task.state.get(cs);
+        assert!(state.is_active() && !matches!(state, State::Ready), "stray timeout");
         timeouts.push(task);
     });
 
@@ -584,11 +653,5 @@ pub(crate) fn release(cs: Cs<'_>, task: TaskRef) {
         mutex.owner.set(cs, None);
         owned = mutex.next_owned.replace(cs, None);
     }
-    task.in_use.set(cs, false);
-}
-
-/// Whether time passing can make a task ready.
-#[cfg(not(target_os = "none"))]
-pub(crate) fn has_timeouts(cs: Cs<'_>) -> bool {
-    TIMEOUTS.front(cs).is_some()
+    task.state.set(cs, State::Vacant);
 }

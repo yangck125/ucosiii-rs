@@ -9,11 +9,13 @@
 //! `STRESS_SEEDS` to a range such as `0..1000` for more runs.
 
 use std::{
+    future::{Future, poll_fn},
     mem,
     sync::{
         Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
+    task::{Poll, Waker},
 };
 
 use ucosiii::{
@@ -22,7 +24,7 @@ use ucosiii::{
     sched, sim,
     sync::{EventFlags, Mutex, MutexGuard, Queue, ReentrantMutex, Semaphore, Until},
     task::{self, Task, TaskHandle, TaskState},
-    time::{Ticks, delay, now},
+    time::{self, Ticks, delay, delay_until, now},
     timer::{self, Timer},
 };
 
@@ -56,6 +58,24 @@ const IN_QUEUE: usize = NOBODY - 1;
 static FLAGS: EventFlags = EventFlags::new(0);
 /// Which flags each worker is waiting for, if that is what it is doing.
 static CONDITIONS: [StdMutex<Option<Until>>; WORKERS] = [const { StdMutex::new(None) }; WORKERS];
+
+/// How often each worker was signalled since it was spawned, minus how often it has waited for that.
+static SIGNALS: [AtomicU32; WORKERS] = [const { AtomicU32::new(0) }; WORKERS];
+
+/// Something that a worker waits for with a future.
+struct Event {
+    happened: AtomicBool,
+    waker: StdMutex<Option<Waker>>,
+    /// Whether the worker is waiting for it at the moment, if it is waiting at all.
+    awaited: AtomicBool,
+}
+static EVENTS: [Event; WORKERS] = [const {
+    Event {
+        happened: AtomicBool::new(false),
+        waker: StdMutex::new(None),
+        awaited: AtomicBool::new(false),
+    }
+}; WORKERS];
 
 static ONE_SHOT: Timer = Timer::new(|| _ = CALLS.fetch_add(1, Relaxed));
 static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -100,6 +120,23 @@ impl Random {
 
     fn pick<T: Copy>(&mut self, from: &[T]) -> T {
         from[self.below(from.len())]
+    }
+}
+
+impl Event {
+    fn trigger(&self) {
+        self.happened.store(true, Relaxed);
+        let waker = self.waker.lock().unwrap().clone();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn wait(&self) -> impl Future<Output = ()> {
+        poll_fn(|context| {
+            *self.waker.lock().unwrap() = Some(context.waker().clone());
+            if self.happened.swap(false, Relaxed) { Poll::Ready(()) } else { Poll::Pending }
+        })
     }
 }
 
@@ -173,7 +210,12 @@ fn check_failure(error: Error, start: Ticks, ticks: Ticks) {
 /// A delay that may get cancelled.
 fn pause(ticks: Ticks) {
     let start = now();
-    if let Err(error) = delay(ticks) {
+    let result = match ticks % 2 {
+        0 => delay(ticks),
+        // Interrupts may let time pass before this call, so the deadline can be over.
+        _ => delay_until(start.wrapping_add(ticks)),
+    };
+    if let Err(error) = result {
         assert_eq!(error, Error::Cancelled);
         check_failure(error, start, ticks);
     }
@@ -195,7 +237,7 @@ fn work(id: usize, mut random: Random) {
         assert_eq!(task::current(), Some(me), "the wrong task is running");
         let start = now();
         let ticks = random.below(6) as u32;
-        match random.below(21) {
+        match random.below(23) {
             0 => pause(ticks),
             1 | 2 => {
                 let i = random.below(2);
@@ -262,6 +304,23 @@ fn work(id: usize, mut random: Random) {
             17 => change_flags(&mut random),
             18 => use_timer(&mut random),
             19 => _ = me.set_priority(random_priority(&mut random)).unwrap(),
+            20 => match task::wait_signal_timeout(ticks) {
+                Ok(()) => _ = SIGNALS[id].fetch_sub(1, Relaxed),
+                Err(error) => {
+                    check_failure(error, start, ticks);
+                    sim::with_interrupts_masked(|| {
+                        let more = (0..).take_while(|_| task::try_wait_signal().is_ok()).count();
+                        assert_eq!(more, SIGNALS[id].swap(0, Relaxed) as usize);
+                    });
+                }
+            },
+            21 => {
+                EVENTS[id].awaited.store(true, Relaxed);
+                if let Err(error) = task::block_on_timeout(EVENTS[id].wait(), ticks) {
+                    check_failure(error, start, ticks);
+                }
+                EVENTS[id].awaited.store(false, Relaxed);
+            }
             // Ends this task. The main task will start another one.
             _ if random.below(4) == 0 => return,
             _ => sim::tick(),
@@ -323,8 +382,9 @@ fn wait_for_flags(id: usize, random: &mut Random, ticks: Ticks) {
 
 /// What an interrupt handler does. Some of it fails, depending on the state of the task.
 fn interfere(random: &mut Random, tasks: &[TaskHandle]) {
-    match random.below(60) {
-        0..=4 => sim::tick(),
+    match random.below(65) {
+        0..=3 => sim::tick(),
+        4 => time::advance(random.below(5) as u32),
         5..=7 => signal(random.below(2)),
         // Suspended tasks have to be resumed at some time, so that is more likely.
         8 => _ = random.pick(tasks).suspend(),
@@ -356,17 +416,28 @@ fn interfere(random: &mut Random, tasks: &[TaskHandle]) {
                 CANCELLED.fetch_add(1, Relaxed);
             }
         }
+        24 | 25 => {
+            let id = random.below(WORKERS);
+            if tasks[id].signal().is_ok() {
+                SIGNALS[id].fetch_add(1, Relaxed);
+            }
+        }
+        26 | 27 => EVENTS[random.below(WORKERS)].trigger(),
         _ => {}
     }
 }
 
-/// Nobody may be waiting for flags that are in the desired state already.
+/// Nobody may be waiting for something that is the case already.
 fn check_conditions(workers: &[TaskHandle]) {
-    for (worker, condition) in workers.iter().zip(&CONDITIONS) {
-        if let Some(until) = *condition.lock().unwrap()
-            && worker.state() == TaskState::Waiting
-        {
+    for (id, worker) in workers.iter().enumerate() {
+        if worker.state() != TaskState::Waiting {
+            continue;
+        }
+        if let Some(until) = *CONDITIONS[id].lock().unwrap() {
             assert_eq!(FLAGS.try_wait(until), Err(Error::WouldBlock));
+        }
+        if EVENTS[id].awaited.load(Relaxed) {
+            assert!(!EVENTS[id].happened.load(Relaxed), "a future was not woken");
         }
     }
 }
@@ -381,6 +452,8 @@ fn random_priority(random: &mut Random) -> u8 {
 fn spawn_worker(id: usize, random: &mut Random) -> TaskHandle {
     let priority = random_priority(random);
     let seed = random.below(1 << 30) as u32;
+    // Those that the previous one has not waited for are gone.
+    SIGNALS[id].store(0, Relaxed);
     WORKER_TASKS[id].spawn("worker", priority, move || work(id, Random::new(seed))).unwrap()
 }
 
@@ -435,6 +508,7 @@ fn run(seed: u32) {
         let more = [&CALLS, &EXPECTED_CALLS, &PERIODS, &CANCELLED];
         counters.chain(more).for_each(|n| n.store(0, Relaxed));
         CONDITIONS.iter().for_each(|condition| *condition.lock().unwrap() = None);
+        EVENTS.iter().for_each(|event| event.awaited.store(false, Relaxed));
         FLAGS.clear(u32::MAX);
         while ORDERED.try_recv().is_ok() {}
         while FULL.try_send(0).is_ok() {}

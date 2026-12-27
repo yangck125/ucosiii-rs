@@ -147,6 +147,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d5439c4ad607c3c23abf66de8c8bf57ba8adcd1f129e699851a6e43935d339d"
 
 [[package]]
+name = "portable-atomic"
+version = "1.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05c8b63e8d9609db387f0324918f81d68fe27748f084ef092fb35954d0539a85"
+dependencies = [
+ "critical-section",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -163,6 +172,8 @@ dependencies = [
  "cortex-m-rt",
  "cortex-m-semihosting",
  "critical-section",
+ "embedded-hal 1.0.0",
+ "portable-atomic",
  "ucosiii-rs",
 ]
 
@@ -243,10 +254,12 @@ dependencies = [
 
 [[package]]
 name = "ucosiii-rs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cortex-m",
+ "critical-section",
  "defmt",
+ "embedded-hal 1.0.0",
 ]
 
 [[package]]

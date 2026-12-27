@@ -46,11 +46,32 @@ fn masked_interrupts_cannot_occur() {
     assert_eq!(message, "interrupts are masked");
 }
 
+/// Otherwise, they could access the data of the kernel at the same time as a task.
 #[test]
 fn other_threads_cannot_use_the_kernel() {
     static SEMAPHORE: Semaphore = Semaphore::new(0);
-    let message = panic_message(|| SEMAPHORE.signal().unwrap());
-    assert_eq!(message, "the kernel can only be used by the tasks of a simulation");
+    let calls: [fn(); 5] = [
+        || SEMAPHORE.signal().unwrap(),
+        || sim::interrupt(|| {}),
+        || sim::with_interrupts_masked(|| {}),
+        || sim::audit(&[]),
+        sim::tick,
+    ];
+    for call in calls {
+        let expected = "the kernel can only be used by the tasks of a simulation";
+        assert_eq!(panic_message(call), expected);
+    }
+    // Neither can threads that a task has started.
+    sim::run(10, move || {
+        let result = std::thread::spawn(calls[1]).join();
+        assert!(result.is_err());
+    });
+}
+
+#[test]
+fn simulations_cannot_be_nested() {
+    let message = panic_message(|| sim::run(10, || sim::run(10, || {})));
+    assert_eq!(message, "a simulation cannot start another one");
 }
 
 /// Whatever the tasks are doing when `main` returns, the next simulation can use the same objects.

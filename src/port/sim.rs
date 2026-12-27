@@ -41,8 +41,8 @@ use crate::{
     critical::{self, Cs},
     kernel::{self, IDLE, SWITCH},
     task::{Task, TaskHandle},
-    tcb::{State, TaskRef},
-    time::Ticks,
+    tcb::TaskRef,
+    time::{self, Ticks},
     timer,
 };
 
@@ -75,8 +75,12 @@ std::thread_local! {
     static PARTICIPANT: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn mask() -> Mask {
+fn assert_participant() {
     assert!(PARTICIPANT.get(), "the kernel can only be used by the tasks of a simulation");
+}
+
+pub(crate) fn mask() -> Mask {
+    assert_participant();
     Mask(MASKED.swap(true, Relaxed))
 }
 
@@ -105,6 +109,12 @@ pub(crate) fn pend_switch() {
 
 /// Pending switches take place in [`unmask`] already.
 pub(crate) fn barrier() {}
+
+/// Being busy takes no time in the simulation.
+#[cfg(feature = "embedded-hal")]
+pub(crate) fn busy_wait(_count: u32, _per_second: u32) -> bool {
+    true
+}
 
 /// Nothing is saved on the simulated stack.
 pub(crate) const RESERVED_WORDS: usize = 0;
@@ -151,7 +161,7 @@ fn switch_if_pending() {
             continue;
         }
         SWITCH.current.set(cs, to);
-        let ended = matches!(from.state.get(cs), State::Dormant) && !ptr::eq(from, &IDLE);
+        let ended = !from.state.get(cs).is_active() && !ptr::eq(from, &IDLE);
         // The storage of a task that has ended may be reused once another one runs.
         let baton = (!ended).then(|| baton_of(from));
         baton_of(to).pass();
@@ -236,7 +246,7 @@ fn finish(panic: Option<Panic>) {
 /// it returns. Panics if a task panics, or if all of them wait for something that cannot happen.
 ///
 /// There is one kernel per process, so simulations started by different threads run one after
-/// the other.
+/// the other. A simulation cannot start another one.
 pub fn run(priority: u8, main: impl FnOnce() + Send + 'static) {
     run_from(0, priority, main);
 }
@@ -248,6 +258,7 @@ pub fn run_from(first_tick: Ticks, priority: u8, main: impl FnOnce() + Send + 's
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     static MAIN: Task<1024> = Task::new();
 
+    assert!(!PARTICIPANT.get(), "a simulation cannot start another one");
     let _guard = lock(&ONE_AT_A_TIME);
     PARTICIPANT.set(true);
     for flag in [&MASKED, &IN_ISR, &SWITCH_PENDING, &OVER] {
@@ -270,7 +281,7 @@ pub fn run_from(first_tick: Ticks, priority: u8, main: impl FnOnce() + Send + 's
     // This thread is now the idle task: it continues here whenever all tasks are waiting.
     let mut idle_ticks = 0;
     while !OVER.load(Relaxed) {
-        let deadlocked = !critical::with(kernel::has_timeouts) && lock(&ON_UNMASK).is_none();
+        let deadlocked = kernel::until_next_timeout().is_none() && lock(&ON_UNMASK).is_none();
         if deadlocked || idle_ticks == MAX_IDLE_TICKS {
             finish(Some(Box::new("all tasks are waiting, and nothing will wake them")));
         } else {
@@ -303,6 +314,7 @@ pub fn run_from(first_tick: Ticks, priority: u8, main: impl FnOnce() + Send + 's
 ///
 /// Must not be called while interrupts are masked.
 pub fn interrupt(handler: impl FnOnce()) {
+    assert_participant();
     assert!(!MASKED.load(Relaxed), "interrupts are masked");
     let nested = IN_ISR.swap(true, Relaxed);
     handler();
@@ -314,7 +326,7 @@ pub fn interrupt(handler: impl FnOnce()) {
 
 /// Lets one tick pass, as if the calling task had been busy.
 pub fn tick() {
-    interrupt(kernel::tick);
+    interrupt(time::tick);
 }
 
 /// Calls `handler` as an interrupt handler every time that the kernel unmasks interrupts, until
@@ -334,6 +346,7 @@ pub fn with_interrupts_masked<R>(f: impl FnOnce() -> R) -> R {
 /// Checks the internal data of the kernel. `tasks` should be all the tasks that have been
 /// spawned; mistakes related to others may go unnoticed.
 pub fn audit(tasks: &[TaskHandle]) {
+    assert_participant();
     let tasks: Vec<TaskRef> = tasks.iter().map(|task| task.0).collect();
     // `on_unmask` handlers call this too, hence no `critical::with`, which would recurse.
     // SAFETY: this thread has the baton, and there are no interrupts here.

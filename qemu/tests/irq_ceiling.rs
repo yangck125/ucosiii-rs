@@ -3,13 +3,22 @@
 #![no_std]
 #![no_main]
 
-use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
-
-use cortex_m::{Peripherals, register::basepri};
+use cortex_m::Peripherals;
+#[cfg(mainline)]
+use cortex_m::register::basepri;
 use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
-use qemu_tests::{Irq, expect_panic, succeed, timer};
-use ucosiii::{config::IRQ_CEILING, sync::Semaphore, task::Task, time::now};
+use portable_atomic::{AtomicU32, Ordering::Relaxed};
+use qemu_tests::{CORE_CLOCK_HZ, Irq, duration, expect_panic, succeed, timer};
+use ucosiii::{
+    config::{IRQ_CEILING, TICK_HZ},
+    sync::Semaphore,
+    task::Task,
+    time::now,
+};
+
+/// Time between ticks, in processor cycles.
+const TICK_CYCLES: u32 = duration(6000, CORE_CLOCK_HZ);
 
 static MAIN: Task<512> = Task::new();
 static SEMAPHORE: Semaphore = Semaphore::new(0);
@@ -18,13 +27,19 @@ static SEMAPHORE: Semaphore = Semaphore::new(0);
 static KERNEL_PREEMPTED: AtomicU32 = AtomicU32::new(0);
 
 fn run_test(ceiling: u8) {
+    /// Less than the time between ticks, and not a divisor of it.
+    const PERIOD: u32 = 920;
+
+    timer::start();
     Irq::Timer.enable(0, || {
+        // Processors that do not have this register do not support the setting.
+        #[cfg(mainline)]
         if basepri::read() != 0 {
             KERNEL_PREEMPTED.fetch_add(1, Relaxed);
         }
-        timer::interrupt_after(23);
+        timer::interrupt_after(PERIOD);
     });
-    timer::interrupt_after(23);
+    timer::interrupt_after(PERIOD);
     while now() < 500 {
         SEMAPHORE.signal().unwrap();
         SEMAPHORE.wait().unwrap();
@@ -51,5 +66,5 @@ fn main() -> ! {
     };
     let peripherals = Peripherals::take().unwrap();
     MAIN.spawn("main", 10, move || run_test(ceiling.get())).unwrap();
-    ucosiii::start(peripherals.SYST, 150_000)
+    ucosiii::start(peripherals.SYST, TICK_CYCLES * TICK_HZ)
 }

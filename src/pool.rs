@@ -4,6 +4,7 @@
 
 use core::{
     cell::UnsafeCell,
+    fmt,
     marker::PhantomData,
     mem::{ManuallyDrop, MaybeUninit},
     ops::{Deref, DerefMut},
@@ -154,6 +155,20 @@ impl<T, const N: usize> Pool<T, N> {
     pub fn available(&self) -> usize {
         N - usize::from(critical::with(|cs| self.shared.taken.get(cs)))
     }
+
+    /// Returns how many values there are altogether, i.e. `N`.
+    pub const fn capacity(&self) -> usize {
+        N
+    }
+}
+
+impl<T, const N: usize> fmt::Debug for Pool<T, N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pool")
+            .field("available", &self.available())
+            .field("capacity", &N)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<T> Shared<T> {
@@ -208,3 +223,5 @@ impl<T> Drop for Pooled<T> {
         critical::with(|cs| self.pool.put_back(cs, self.slot));
     }
 }
+
+format_like_target!(Pooled);

@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.5.0
+
+The first version on crates.io.
+
+### Added
+
+- Support for Cortex-M0, M0+, M23 and M33. The latter checks the stack pointer itself, so nothing can
+  skip the end of a stack, and the kernel does not use the MPU there.
+- `TaskHandle::signal` and `task::wait_signal`: every task has a semaphore of its own.
+- `time::delay_until` is for tasks that do something periodically: the time that this takes does not add
+  to the period.
+- `task::block_on` runs a future, so that a task can use asynchronous drivers.
+- `time::Delay` implements the delays of `embedded-hal` 1.0, with the feature `embedded-hal`.
+- `time::advance` and `time::until_next_timeout`, for applications that stop the ticks in order to save
+  power while nothing happens.
+- The module `coming_from_c` lists what corresponds to the functions of μC/OS-III.
+- `Queue::is_full`, `Queue::capacity` and `Pool::capacity`. All public types implement `Debug`, and more
+  of them `defmt::Format`.
+
+A program that uses none of this is as large as before, and as fast.
+
+### Changed
+
+- `TaskState` is `#[non_exhaustive]`, so a `match` needs an arm for other states.
+
+### Fixed
+
+- `sim::interrupt` and `sim::audit` accepted calls from threads that do not belong to the simulation,
+  which could then access the data of the kernel at the same time as a task. Now they panic, as all
+  other functions do.
+- `sim::run` within a simulation panics instead of waiting forever.
+
 ## 0.4.0
 
 ### Added

@@ -1,8 +1,9 @@
 //! What happens when a stack overflows, or when there is another fault. Most scenarios end with a
 //! panic, and the next one begins after a reset.
 //!
-//! If the processor has an MPU, the kernel uses it to prevent damage. Otherwise, or if something
-//! skips the protected area, it notices the overflow at the next context switch.
+//! The overflow must not do any damage if the processor has an MPU or checks the stack pointer itself.
+//! Otherwise, or if something skips the area that the MPU protects, it has to be noticed at the next
+//! context switch.
 
 #![no_std]
 #![no_main]
@@ -12,20 +13,19 @@ use core::{
     fmt::{self, Write},
     hint::black_box,
     str,
-    sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed},
 };
 
 use cortex_m::{
     Peripherals,
     interrupt::{self, InterruptNumber},
-    peripheral::{
-        MPU, SCB,
-        scb::{Exception, VectActive},
-    },
+    peripheral::{NVIC, SCB},
 };
 use cortex_m_rt::entry;
 use cortex_m_semihosting::hprintln;
-use qemu_tests::{Irq, enable_fpu, expect_panic_then, has_mpu, succeed};
+use portable_atomic::{AtomicU32, Ordering::Relaxed};
+use qemu_tests::{
+    CORE_CLOCK_HZ, Irq, enable_fpu, expect_panic_then, has_mpu, stacks_are_protected, succeed,
+};
 use ucosiii::{
     config::STACK_GUARD,
     task::{self, Task},
@@ -43,6 +43,8 @@ const SCENARIOS: &[(&str, fn())] = &[
     ("overflow_that_skips_the_guard", overflow_that_skips_the_guard),
     ("overflow_by_recursion", overflow_by_recursion),
     ("overflow_with_consequences", overflow_with_consequences),
+    ("overflow_of_main_stack", overflow_of_main_stack),
+    ("fault_in_main", fault_in_main),
     ("fault_in_task", fault_in_task),
     ("fault_in_interrupt_handler", fault_in_interrupt_handler),
     ("regions_of_application_stay_in_use", regions_of_application_stay_in_use),
@@ -50,22 +52,32 @@ const SCENARIOS: &[(&str, fn())] = &[
     ("region_of_kernel_is_in_use", region_of_kernel_is_in_use),
 ];
 
-/// Not cleared by a reset, but by QEMU when it starts.
-#[unsafe(link_section = ".uninit.SCENARIO")]
-static SCENARIO: AtomicUsize = AtomicUsize::new(0);
+/// Where to continue after a reset, which does not change this. When the power is turned on, it can be
+/// anything, so only what follows on `MARK` counts.
+#[unsafe(link_section = ".uninit.NEXT")]
+static NEXT: AtomicU32 = AtomicU32::new(0);
+const MARK: u32 = 0x5CE_A210;
+
+static SCENARIO: AtomicU32 = AtomicU32::new(0);
 
 fn next_scenario() -> ! {
-    SCENARIO.fetch_add(1, Relaxed);
+    NEXT.store(MARK + SCENARIO.load(Relaxed) + 1, Relaxed);
     SCB::sys_reset()
 }
 
 #[entry]
 fn main() -> ! {
     let peripherals = Peripherals::take().unwrap();
-    let Some((name, prepare)) = SCENARIOS.get(SCENARIO.load(Relaxed)) else { succeed() };
+    // If somebody aborts the test, the next run has to start at the beginning.
+    let index = match NEXT.swap(0, Relaxed).wrapping_sub(MARK) {
+        index if index as usize <= SCENARIOS.len() => index,
+        _ => 0,
+    };
+    SCENARIO.store(index, Relaxed);
+    let Some((name, prepare)) = SCENARIOS.get(index as usize) else { succeed() };
     hprintln!("test {}", name);
     prepare();
-    ucosiii::start(peripherals.SYST, 150_000)
+    ucosiii::start(peripherals.SYST, CORE_CLOCK_HZ)
 }
 
 #[repr(C)]
@@ -102,16 +114,19 @@ fn spawn(entry: fn(), then: fn() -> !) {
 /// Like [`check_memory`], but also makes sure that this is not HardFault, at which a debugger could
 /// have stopped the processor.
 fn check_exception_and_memory() -> ! {
-    if has_mpu() && STACK_GUARD != 0 && cfg!(feature = "fault-handler") {
-        let expected = VectActive::Exception(Exception::MemoryManagement);
-        assert!(SCB::vect_active() == expected);
+    if stacks_are_protected() && cfg!(feature = "fault-handler") {
+        const MEMORY_MANAGEMENT: u32 = 4;
+        const USAGE_FAULT: u32 = 6;
+        // SAFETY: the register can be read at any time.
+        let exception = unsafe { (*SCB::PTR).icsr.read() } & 0x1FF;
+        assert_eq!(exception, if cfg!(armv8m) { USAGE_FAULT } else { MEMORY_MANAGEMENT });
     }
     check_memory()
 }
 
 /// Continues with the next scenario if the overflow did no damage, unless that was inevitable.
 fn check_memory() -> ! {
-    if has_mpu() && STACK_GUARD != 0 {
+    if stacks_are_protected() {
         // SAFETY: a guard consists of words that the kernel has initialised.
         let guard = unsafe { &*(guard_base() as *const [AtomicU32; STACK_GUARD / 4]) };
         let intact = MEMORY.below.iter().all(|word| word.load(Relaxed) == 0)
@@ -138,7 +153,13 @@ extern "C" fn use_stack(end: usize) {
 /// Pushes nine registers at once while the stack pointer has another value.
 #[unsafe(naked)]
 extern "C" fn push_with_sp(sp: usize) {
-    naked_asm!("mov    r1, sp", "mov    sp, r0", "push   {{r1-r9}}", "mov    sp, r1", "bx     lr",)
+    naked_asm!(
+        "mov    r1, sp",
+        "mov    sp, r0",
+        "push   {{r0-r7, lr}}",
+        "mov    sp, r1",
+        "bx     lr",
+    )
 }
 
 /// Calls `f` with another stack pointer.
@@ -154,20 +175,24 @@ extern "C" fn call_with_sp(sp: usize, f: extern "C" fn()) {
     )
 }
 
-/// Triggers an interrupt while the stack pointer has another value.
-#[unsafe(naked)]
-extern "C" fn interrupt_with_sp(sp: usize, irq: u32) {
-    naked_asm!(
-        "mov    r2, sp",
-        "mov    sp, r0",
-        "movw   r3, #0xEF00", // STIR, the software trigger interrupt register
-        "movt   r3, #0xE000",
-        "str    r1, [r3]",
-        "dsb",
-        "isb",
-        "mov    sp, r2",
-        "bx     lr",
-    )
+/// Triggers interrupt A while the stack pointer has another value.
+fn interrupt_with_sp(sp: usize) {
+    #[unsafe(naked)]
+    extern "C" fn write_with_sp(sp: usize, value: u32, register: *mut u32) {
+        naked_asm!(
+            "mov    r3, sp",
+            "mov    sp, r0",
+            "str    r1, [r2]",
+            "dsb",
+            "isb",
+            "mov    sp, r3",
+            "bx     lr",
+        )
+    }
+
+    // SAFETY: this only calculates the address of a register.
+    let set_pending = unsafe { (&raw const (*NVIC::PTR).ispr).cast_mut() };
+    write_with_sp(sp, 1 << Irq::A.number(), set_pending.cast());
 }
 
 extern "C" fn wait() {
@@ -194,29 +219,37 @@ fn overflow_with_interrupts_masked() {
 /// The processor saves 8 words, but there is space for only 4.
 fn overflow_by_interrupt() {
     Irq::A.enable(0x80, || {});
-    let entry = || interrupt_with_sp(stack_base() + 4 * 4, Irq::A.number().into());
-    spawn(entry, check_memory);
+    spawn(|| interrupt_with_sp(stack_base() + 4 * 4), check_memory);
 }
 
 /// The processor makes space for 26 words, but does not write to those meant for the registers of
 /// the FPU. The others would end up beyond a small guard, without touching it.
 fn overflow_by_interrupt_with_fpu() {
-    if STACK_GUARD < 128 || !has_mpu() || !enable_fpu() {
-        hprintln!("  skipped");
-        next_scenario()
+    let skips_guard = (1..128).contains(&STACK_GUARD);
+    if !stacks_are_protected() || skips_guard || !enable_fpu() {
+        skip()
     }
     Irq::A.enable(0x80, || {});
     let entry = || {
         // From now on, the task counts as one that uses the FPU.
         use_fpu();
-        interrupt_with_sp(stack_base() + 4 * 8, Irq::A.number().into());
+        interrupt_with_sp(stack_base() + 4 * 8);
     };
     spawn(entry, check_memory);
 }
 
+fn skip() -> ! {
+    hprintln!("  skipped");
+    next_scenario()
+}
+
 #[unsafe(naked)]
 extern "C" fn use_fpu() {
-    naked_asm!(".fpu fpv4-sp-d16", "vmov s0, r0", "bx lr")
+    naked_asm!(
+        ".inst.n 0xee00", // vmov s0, r0
+        ".inst.n 0x0a10",
+        "bx     lr",
+    )
 }
 
 /// Depending on what the compiler makes of it, this can skip the guard.
@@ -263,6 +296,32 @@ fn overflow_with_consequences() {
     spawn(entry, check_memory);
 }
 
+/// An application can also set a limit for the stack of `main` and the interrupt handlers, if the
+/// processor supports that. The running task has nothing to do with it.
+fn overflow_of_main_stack() {
+    #[cfg(not(all(mainline, armv8m)))]
+    skip();
+    #[cfg(all(mainline, armv8m))]
+    {
+        use cortex_m::register::{msp, msplim};
+
+        #[unsafe(naked)]
+        extern "C" fn allocate_16_kib() {
+            naked_asm!("mov    r1, sp", "sub.w  sp, #0x4000", "mov    sp, r1", "bx     lr")
+        }
+
+        // Enough for reporting the fault.
+        // SAFETY: the stack is much larger than this.
+        unsafe { msplim::write(msp::read() - 0x2000) };
+        Irq::A.enable(0x80, || {
+            expect_panic_then("fault at 0x", next_scenario);
+            allocate_16_kib();
+            panic!("nothing has happened");
+        });
+        MEMORY.task.spawn("test", 5, || Irq::A.trigger()).unwrap();
+    }
+}
+
 // ---- Other faults ----
 
 #[unsafe(naked)]
@@ -294,6 +353,12 @@ fn cause_fault() {
     undefined_instruction();
 }
 
+/// The kernel has not been started yet, so there is no task whose stack could have overflowed.
+fn fault_in_main() {
+    expect_fault();
+    cause_fault();
+}
+
 fn fault_in_task() {
     expect_fault();
     MEMORY.task.spawn("test", 5, cause_fault).unwrap();
@@ -313,19 +378,21 @@ fn fault_in_interrupt_handler() {
 struct Protected([AtomicU32; 8]);
 static PROTECTED: Protected = Protected([const { AtomicU32::new(0) }; 8]);
 
-/// Uses a region of the MPU to make `PROTECTED` read-only. Skips the scenario if there is no MPU.
+/// Uses a region of the MPU to make `PROTECTED` read-only. Skips the scenario if the kernel does not
+/// use the MPU anyway.
 fn protect(region: u32, enable: bool) {
-    if !has_mpu() || STACK_GUARD == 0 {
-        hprintln!("  skipped");
-        next_scenario()
+    if STACK_GUARD == 0 || !has_mpu() {
+        skip()
     }
-    // SAFETY: nobody else uses the MPU yet, and the region does not contain anything else.
-    unsafe {
-        let mpu = &*MPU::PTR;
-        mpu.rnr.write(region);
-        mpu.rbar.write(&raw const PROTECTED as u32);
-        mpu.rasr.write(1 << 28 | 0b101 << 24 | 0b1011 << 16 | 4 << 1 | 1);
-        mpu.ctrl.write(if enable { 0b101 } else { 0 });
+    let registers: [(u32, u32); 4] = [
+        (0xE000_ED98, region),
+        (0xE000_ED9C, &raw const PROTECTED as u32),
+        (0xE000_EDA0, 1 << 28 | 0b101 << 24 | 0b1011 << 16 | 4 << 1 | 1),
+        (0xE000_ED94, if enable { 0b101 } else { 0 }),
+    ];
+    for (address, value) in registers {
+        // SAFETY: nobody else uses the MPU yet, and the region does not contain anything else.
+        unsafe { (address as *mut u32).write_volatile(value) };
     }
     cortex_m::asm::dsb();
     cortex_m::asm::isb();
@@ -336,7 +403,7 @@ fn regions_of_application_stay_in_use() {
     let task = MEMORY.task.spawn("test", 5, || {
         delay(1).unwrap();
         assert_eq!(PROTECTED.0[0].load(Relaxed), 0);
-        expect_panic_then("fault at 0x0000", next_scenario);
+        expect_panic_then("fault at 0x", next_scenario);
         PROTECTED.0[0].store(1, Relaxed);
         cortex_m::asm::dsb();
         panic!("nothing has happened");

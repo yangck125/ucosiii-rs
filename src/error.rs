@@ -6,22 +6,28 @@ use core::fmt;
 #[non_exhaustive]
 pub enum Error {
     /// The timeout expired.
+    #[doc(alias = "OS_ERR_TIMEOUT")]
     Timeout,
     /// [`TaskHandle::cancel_wait`](crate::task::TaskHandle::cancel_wait) was called for the task.
+    #[doc(alias = "OS_ERR_PEND_ABORT")]
     Cancelled,
     /// A `try_` call could not complete immediately.
+    #[doc(alias = "OS_ERR_PEND_WOULD_BLOCK")]
     WouldBlock,
     /// The call is not allowed in an interrupt handler.
     InIsr,
     /// The call would have to wait, but interrupts are masked.
     InCriticalSection,
     /// The call would have to wait, but the scheduler is locked.
+    #[doc(alias = "OS_ERR_SCHED_LOCKED")]
     SchedulerLocked,
     /// The call would have to wait, but the kernel has not been started.
+    #[doc(alias = "OS_ERR_OS_NOT_RUNNING")]
     NotStarted,
     /// A semaphore count, suspension depth or lock depth would overflow.
     Overflow,
     /// The calling task already owns the mutex.
+    #[doc(alias = "OS_ERR_MUTEX_OWNER")]
     AlreadyOwned,
     /// The task cannot be deleted while it owns a mutex.
     OwnsMutex,

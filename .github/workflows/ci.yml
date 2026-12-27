@@ -15,7 +15,7 @@ jobs:
   check:
     # The version of QEMU, and thereby the behaviour of the emulated processors, depends on this.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - name: Install QEMU
@@ -32,14 +32,32 @@ jobs:
       - name: Check that the lock files were up to date
         run: git diff --exit-code
 
-  # Looks for undefined behaviour.
-  miri:
+  # What crates.io would get.
+  package:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: tools/install-toolchain.sh
+      - name: Build an application with the package
+        run: tools/check-package.sh
+
+  # What requires a nightly toolchain: looks for undefined behaviour, and builds the documentation in
+  # the same way as docs.rs.
+  nightly:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: tools/install-toolchain.sh --miri
+      - name: Build the documentation
+        run: |
+          source tools/env.sh
+          cargo +nightly doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: --cfg docsrs -D warnings
       - name: Run the tests in Miri
         run: tools/miri.sh
 
@@ -52,6 +70,9 @@ jobs:
       - name: Build with the version given in Cargo.toml
         run: |
           version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
-          rustup toolchain install "$version" --profile minimal --target thumbv7em-none-eabi
+          rustup toolchain install "$version" --profile minimal
           cargo "+$version" build --all-features
-          cargo "+$version" build --all-features --target thumbv7em-none-eabi
+          for architecture in v6m v7m v7em v8m.base v8m.main; do
+              rustup target add --toolchain "$version" "thumb$architecture-none-eabi"
+              cargo "+$version" build --all-features --target "thumb$architecture-none-eabi"
+          done

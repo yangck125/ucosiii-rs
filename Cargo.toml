@@ -1,18 +1,21 @@
 [package]
 name = "ucosiii-rs"
-description = "A safe, embedded Rust implementation of the μC/OS-III real-time operating system"
-version = "0.4.0"
+description = "A preemptive real-time kernel for Cortex-M microcontrollers, modelled on μC/OS-III"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
 repository = "https://github.com/yangck125/ucosiii-rs"
 readme = "README.md"
-authors = ["Yangck <yangck125@163.com>"]
-keywords = ["rtos", "embedded", "realtime", "ucos", "os"]
-categories = ["embedded", "no-std"]
-include = ["/src", "/tests", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+authors = ["Yangck"]
+keywords = ["rtos", "cortex-m", "embedded", "scheduler", "ucos"]
+categories = ["embedded", "no-std::no-alloc", "concurrency"]
+include = ["/src", "/tests", "/build.rs", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+# There can only be one kernel in a program, so Cargo must not combine several versions.
+links = "ucosiii"
 
 [package.metadata.docs.rs]
+all-features = true
 targets = ["thumbv7em-none-eabihf", "x86_64-unknown-linux-gnu"]
 
 [lib]
@@ -23,16 +26,26 @@ default = ["systick", "fault-handler"]
 # Provide `start`, which uses SysTick for the system tick, and define the handler of SysTick.
 systick = []
 # Turn faults of the processor, among them stack overflows, into panics that tell the cause, and define
-# the handlers of HardFault and MemoryManagement for that.
+# the handlers of HardFault and, depending on the processor, MemoryManagement or UsageFault for that.
 fault-handler = []
-# Implement `defmt::Format` for errors and task states.
+# Implement `defmt::Format` for errors, states and handles.
 defmt = ["dep:defmt"]
+# Provide `time::Delay`, which implements the delays of embedded-hal 1.0.
+embedded-hal = ["dep:embedded-hal"]
 
 [dependencies]
 defmt = { version = "1", optional = true }
+embedded-hal = { version = "1", optional = true }
 
 [target.'cfg(all(target_arch = "arm", target_os = "none"))'.dependencies]
 cortex-m = "0.7"
+
+[dev-dependencies]
+critical-section = "1"
+
+[[test]]
+name = "delay"
+required-features = ["embedded-hal"]
 
 [workspace]
 members = ["qemu"]

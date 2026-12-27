@@ -1,3 +1,5 @@
+use core::fmt;
+
 use crate::{
     critical::{self, CsCell},
     error::{Error, Result},
@@ -99,5 +101,11 @@ impl Semaphore {
             self.count.set(cs, count);
             Ok(())
         })
+    }
+}
+
+impl fmt::Debug for Semaphore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore").field("count", &self.count()).finish_non_exhaustive()
     }
 }
