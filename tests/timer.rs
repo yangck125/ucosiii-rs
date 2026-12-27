@@ -252,6 +252,29 @@ fn several_tasks_can_run_timers() {
     });
 }
 
+/// If one of several tasks that run the timers is gone or suspended, the others take over.
+#[test]
+fn one_of_several_services_stops() {
+    static TASKS: [Task<256>; 3] = [const { Task::new() }; 3];
+    static CALLS: Log<(&str, Ticks)> = Log::new(vec![]);
+    static TIMER: Timer = Timer::new(|| {
+        CALLS.lock().unwrap().push((task::current().unwrap().name(), now()));
+    });
+    sim::run(10, || {
+        let [first, second, _] = [("first", 5), ("second", 6), ("third", 7)].map({
+            let mut tasks = TASKS.iter();
+            move |(name, priority)| tasks.next().unwrap().spawn(name, priority, timer::run).unwrap()
+        });
+        TIMER.start_once(5);
+        first.delete().unwrap();
+        delay(10).unwrap();
+        TIMER.start_once(5);
+        second.suspend().unwrap();
+        delay(10).unwrap();
+        assert_eq!(*CALLS.lock().unwrap(), [("second", 5), ("third", 15)]);
+    });
+}
+
 #[test]
 fn service_returns_if_it_cannot_wait() {
     sim::run(10, || {

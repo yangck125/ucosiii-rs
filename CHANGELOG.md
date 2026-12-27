@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+
+- The MPU, if there is one, stops a task whose stack overflows before it can damage other data. So
+  far, the kernel only noticed that at the next context switch. This takes 32 bytes per task, 7
+  instructions per context switch, and 0.2 KB of flash. `UCOSIII_STACK_GUARD` changes the size of the
+  protected area, or turns it off.
+- Faults of the processor cause a panic that tells the address of the instruction, or names the task
+  if its stack has overflowed. Before, the program just stopped, unless it had a handler for
+  `HardFault`. This takes 0.2 KB of flash. The feature `fault-handler` turns it off, and
+  `check_stack` is for applications with a handler of their own.
+- `TaskHandle::set_priority` changes the priority of a task.
+- `TaskHandle::cancel_wait` makes the call in which a task is waiting fail with `Error::Cancelled`.
+  That is a way to end a task from the outside which drops the values on its stack, unlike `delete`.
+
+These functions correspond to `OSTaskChangePrio` and `OS…PendAbort` of μC/OS-III.
+
+### Changed
+
+- The kernel defines the handlers of `HardFault` and `MemoryManagement`, and uses region 7 of the MPU. An
+  application that has such a handler gets an error from the linker, and has to disable the feature
+  `fault-handler`. One that uses the MPU has to enable it before it starts the kernel.
+
+### Fixed
+
+- If several tasks ran the timers, and the most urgent of them got suspended or deleted while it was
+  waiting, the others did not take over.
+
 ## 0.3.0
 
 ### Added

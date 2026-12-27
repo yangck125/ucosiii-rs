@@ -34,8 +34,12 @@ harness = false
 name = "stack_usage"
 harness = false
 
+[features]
+default = ["fault-handler"]
+fault-handler = ["ucosiii-rs/fault-handler"]
+
 [dependencies]
-ucosiii-rs = { path = ".." }
+ucosiii-rs = { path = "..", default-features = false, features = ["systick"] }
 
 cortex-m = { version = "0.7", features = ["critical-section-single-core"] }
 cortex-m-rt = "0.7"

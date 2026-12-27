@@ -61,6 +61,7 @@ fn calls_before_start() {
     assert_eq!(*DATA.lock().unwrap(), 1);
     assert_eq!(delay(1), Err(Error::NotStarted));
     assert_eq!(NEVER.wait(), Err(Error::NotStarted));
+    ucosiii::check_stack();
 }
 
 fn run_tests(lent: &'static mut [u32; 32]) {
@@ -329,7 +330,8 @@ fn registers_survive_preemption() {
 }
 
 /// Interrupts at irregular intervals signal semaphores, while the tasks that wait for these also
-/// compete for a mutex and get suspended now and then. In the end, the numbers must add up.
+/// compete for a mutex. Now and then, they get suspended, their priorities change, and what they are
+/// waiting for is cancelled. In the end, the numbers must add up.
 fn nothing_gets_lost_under_load() {
     /// Average time between interrupts.
     const PERIOD: u32 = 100 * SLOWDOWN;
@@ -338,6 +340,7 @@ fn nothing_gets_lost_under_load() {
     static PRODUCED: [AtomicU32; TASKS] = [const { AtomicU32::new(0) }; TASKS];
     static CONSUMED: Mutex<[u32; TASKS]> = Mutex::new([0; TASKS]);
     static TIMEOUTS: AtomicU32 = AtomicU32::new(0);
+    static CANCELLED: AtomicU32 = AtomicU32::new(0);
     static CONSUMERS: [Task<256>; TASKS] = [const { Task::new() }; TASKS];
 
     let consumers = array::from_fn::<_, TASKS, _>(|i| {
@@ -347,7 +350,13 @@ fn nothing_gets_lost_under_load() {
                 loop {
                     match ITEMS[i].wait_timeout(1 + random.below(3)) {
                         Ok(()) => {
-                            let mut consumed = CONSUMED.lock().unwrap();
+                            let mut consumed = loop {
+                                match CONSUMED.lock() {
+                                    Ok(guard) => break guard,
+                                    Err(error) => assert_eq!(error, Error::Cancelled),
+                                }
+                                CANCELLED.fetch_add(1, Relaxed);
+                            };
                             let before = consumed[i];
                             // Enough to be interrupted while working with the data.
                             for _ in 0..random.below(200) {
@@ -355,9 +364,8 @@ fn nothing_gets_lost_under_load() {
                             }
                             consumed[i] = before + 1;
                         }
-                        Err(Error::Timeout) => {
-                            TIMEOUTS.fetch_add(1, Relaxed);
-                        }
+                        Err(Error::Timeout) => _ = TIMEOUTS.fetch_add(1, Relaxed),
+                        Err(Error::Cancelled) => _ = CANCELLED.fetch_add(1, Relaxed),
                         Err(error) => panic!("{error}"),
                     }
                 }
@@ -371,6 +379,8 @@ fn nothing_gets_lost_under_load() {
         let i = random.below(TASKS as u32) as usize;
         ITEMS[i].signal().unwrap();
         PRODUCED[i].fetch_add(1, Relaxed);
+        // Must not be mistaken, even if this has interrupted the context switch.
+        ucosiii::check_stack();
         timer::interrupt_after(PERIOD / 2 + random.below(PERIOD));
         RANDOM.store(random.0, Relaxed);
     });
@@ -382,6 +392,11 @@ fn nothing_gets_lost_under_load() {
         delay(random.below(3)).unwrap();
         consumer.resume().unwrap();
         delay(random.below(3)).unwrap();
+        match random.below(3) {
+            0 => _ = consumer.set_priority(12 + random.below(5) as u8).unwrap(),
+            1 => consumer.cancel_wait().unwrap(),
+            _ => {}
+        }
     }
     Irq::Timer.disable();
     while ITEMS.iter().any(|items| items.count() > 0) {
@@ -390,10 +405,10 @@ fn nothing_gets_lost_under_load() {
     delay(100).unwrap();
 
     let produced = PRODUCED.each_ref().map(|n| n.load(Relaxed));
-    let timeouts = TIMEOUTS.load(Relaxed);
-    hprintln!("  signals: {:?}, timeouts: {}", produced, timeouts);
+    let failures = [&TIMEOUTS, &CANCELLED].map(|n| n.load(Relaxed));
+    hprintln!("  signals: {:?}, timeouts, cancelled waits: {:?}", produced, failures);
     assert_eq!(*CONSUMED.lock().unwrap(), produced);
-    assert!(produced.iter().all(|&n| n > 100) && timeouts > 100);
+    assert!(produced.iter().chain(&failures).all(|&n| n > 100));
     for consumer in consumers {
         consumer.delete().unwrap();
     }

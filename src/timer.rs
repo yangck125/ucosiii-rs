@@ -18,7 +18,7 @@
 
 use crate::{
     critical::{self, Cs, CsCell},
-    error::Result,
+    error::{Error, Result},
     kernel,
     list::{Link, Linked, List},
     tcb::{Outcome, State, TaskRef, WaitQueue},
@@ -52,8 +52,8 @@ impl Linked for ByDeadline {
 
 /// Timers that are running, sorted by deadline.
 static RUNNING: List<ByDeadline> = List::new();
-/// The tasks that are waiting in [`run`], the first of them for the next deadline.
-static SERVICE: WaitQueue = WaitQueue::new();
+/// The tasks that are waiting in [`run`], all of them for the next deadline.
+static SERVICES: WaitQueue = WaitQueue::new();
 /// Deadlines are compared relative to this, so that their order survives the tick counter wrapping
 /// around. No running timer has an earlier one.
 static BASE: CsCell<Ticks> = CsCell::new(0);
@@ -96,7 +96,7 @@ impl Timer {
             // Counts from now, even if the service is late.
             let late = kernel::now().wrapping_sub(base);
             self.schedule(cs, base, late.saturating_add(delay));
-            update_service(cs);
+            update_services(cs);
         });
     }
 
@@ -109,7 +109,7 @@ impl Timer {
         critical::with(|cs| {
             let running = self.link.is_linked(cs);
             RUNNING.remove(cs, self);
-            update_service(cs);
+            update_services(cs);
             running
         })
     }
@@ -149,17 +149,17 @@ fn advance_base(cs: Cs<'_>) -> Ticks {
     new
 }
 
-/// Makes the service wake up in time for the first timer. If it is not waiting, it will see for
-/// itself.
-fn update_service(cs: Cs<'_>) {
-    let Some(service) = SERVICE.front(cs) else { return };
+/// Makes the waiting services wake up in time for the first timer. The others will see for
+/// themselves. Usually there is only one, but if there are more, each of them must be able to do
+/// without the others, which may get suspended or deleted.
+fn update_services(cs: Cs<'_>) {
     let base = advance_base(cs);
     let deadline = RUNNING.front(cs).map(|timer| timer.deadline.get(cs));
     if deadline == Some(base) {
-        kernel::end_wait(cs, service, Outcome::Done);
+        SERVICES.for_each(cs, |service| kernel::end_wait(cs, service, Outcome::Done));
         kernel::reschedule(cs);
     } else {
-        kernel::change_timeout(cs, service, deadline);
+        SERVICES.for_each(cs, |service| kernel::change_timeout(cs, service, deadline));
     }
 }
 
@@ -169,7 +169,7 @@ fn update_service(cs: Cs<'_>) {
 /// of other timers when all the tasks are busy.
 ///
 /// This only returns if the calling task cannot wait, for example because it has locked the
-/// scheduler.
+/// scheduler, or if somebody [cancels](crate::task::TaskHandle::cancel_wait) that.
 #[doc(alias = "OS_TmrTask")]
 pub fn run() -> Result<()> {
     enum Next {
@@ -190,19 +190,38 @@ pub fn run() -> Result<()> {
                     timer.schedule(cs, base, period);
                 }
                 // If there is another service, it takes over while this one is busy.
-                update_service(cs);
+                update_services(cs);
                 return Ok(Next::Call(timer.callback));
             }
             // Nothing is due, so `base` is the present.
             let timeout = first.map(|timer| timer.deadline.get(cs).wrapping_sub(base));
-            kernel::begin_wait(cs, outer, State::Waiting(&SERVICE), timeout).map(Next::Wait)
+            kernel::begin_wait(cs, outer, State::Waiting(&SERVICES), timeout).map(Next::Wait)
         })?;
         match next {
             Next::Call(callback) => callback(),
-            // It does not matter whether a timer is due or was started; the next round will tell.
-            Next::Wait(task) => _ = task.outcome(),
+            Next::Wait(task) => match task.outcome() {
+                // It does not matter if a timer is due or was started; the next round will tell.
+                Ok(()) | Err(Error::Timeout) => {}
+                Err(error) => return Err(error),
+            },
         }
     }
+}
+
+/// Panics unless the timers are sorted, and all waiting services will wake up for the first one.
+#[cfg(not(target_os = "none"))]
+pub(crate) fn audit(cs: Cs<'_>) {
+    let mut last = 0;
+    RUNNING.audit(cs, |timer| {
+        let offset = timer.deadline.get(cs).wrapping_sub(BASE.get(cs));
+        assert!(offset >= last, "timers are not sorted");
+        last = offset;
+    });
+    let deadline = RUNNING.front(cs).map(|timer| timer.deadline.get(cs));
+    SERVICES.audit(cs, |service| {
+        let timeout = service.timed.is_linked(cs).then(|| service.deadline.get(cs));
+        assert_eq!(timeout, deadline, "timer service will not wake up in time");
+    });
 }
 
 /// Stops all timers.

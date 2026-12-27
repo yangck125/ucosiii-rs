@@ -83,4 +83,4 @@ pub use port::sim;
 #[cfg(all(target_arch = "arm", target_os = "none", feature = "systick"))]
 pub use port::start;
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-pub use port::start_without_tick;
+pub use port::{check_stack, start_without_tick};

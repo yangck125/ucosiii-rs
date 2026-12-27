@@ -11,24 +11,26 @@ use core::{
     mem::offset_of,
     num::NonZeroU8,
     ptr,
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
 
+#[cfg(feature = "fault-handler")]
+use cortex_m::peripheral::scb::Exception;
 #[cfg(feature = "systick")]
 use cortex_m::peripheral::{SYST, syst::SystClkSource};
 use cortex_m::{
-    peripheral::{NVIC, SCB, scb::SystemHandler},
-    register::{basepri, primask},
+    peripheral::{MPU, NVIC, SCB, scb::SystemHandler},
+    register::{basepri, primask, psp},
 };
 
 use super::Entry;
 #[cfg(feature = "systick")]
 use crate::config::TICK_HZ;
 use crate::{
-    config::IRQ_CEILING,
-    critical,
+    config::{IRQ_CEILING, STACK_GUARD},
+    critical::{self, Cs, CsCell},
     kernel::{self, IDLE, SWITCH, Switch},
-    task::{STACK_PAINT, Stack, TaskHandle},
+    task::{STACK_PAINT, Stack},
     tcb::{TaskRef, Tcb},
 };
 
@@ -140,9 +142,10 @@ pub(crate) fn barrier() {
 /// r4 to r11 and the exception return value.
 const CORE_REGISTERS: usize = 9;
 
-/// What has to be left of a stack before a context switch: space for the core registers, and a
-/// word that never gets overwritten unless the stack overflows.
-pub(crate) const GUARD_WORDS: usize = CORE_REGISTERS + 1;
+/// What has to be left of a stack before a context switch: space for the core registers. Before
+/// that comes the canary, a word that never gets overwritten unless the stack overflows. It is the
+/// last word of the stack guard if there is one, and otherwise takes up space on the stack.
+pub(crate) const RESERVED_WORDS: usize = CORE_REGISTERS + (STACK_GUARD == 0) as usize;
 
 /// Gives `task` the context of one that was interrupted right before calling `entry(arg)`.
 ///
@@ -195,7 +198,7 @@ unsafe extern "C" fn PendSV() {
         "subeq  r0, #64",
         "cmp    r0, r1",
         "blo    3f",
-        "ldr    r12, [r1, #-{guard}]",
+        "ldr    r12, [r1, #-{canary}]",
         "cmp    r12, #{paint}",
         "bne    3f",
 
@@ -215,6 +218,18 @@ unsafe extern "C" fn PendSV() {
         "str    r2, [r3, #{current}]",
         "cpsie  i",
 
+        // Move the stack guard. This takes effect with the exception return at the latest, and
+        // until then, it does not matter which one is in place.
+        ".if    {stack_guard}",
+        "ldr    r1, [r2, #{stack_limit}]",
+        "sub    r1, #{guard_region}",
+        "movw   r3, #:lower16:{guard_register}",
+        "movt   r3, #:upper16:{guard_register}",
+        "ldr    r3, [r3]",
+        "str    r1, [r3]",
+        "dsb",
+        ".endif",
+
         "ldr    r0, [r2, #{sp}]",
         "ldmia  r0!, {{r4-r11, lr}}",
         "tst    lr, #0x10",
@@ -233,21 +248,184 @@ unsafe extern "C" fn PendSV() {
         next = const offset_of!(Switch, next),
         sp = const offset_of!(Tcb, sp),
         stack_limit = const offset_of!(Tcb, stack_limit),
-        guard = const GUARD_WORDS * 4,
+        canary = const CANARY_OFFSET,
         paint = const STACK_PAINT,
         overflow = sym stack_overflow,
+        stack_guard = const STACK_GUARD,
+        guard_region = const GUARD_REGION_OFFSET,
+        guard_register = sym GUARD_REGISTER,
     )
 }
 
+// ---- Stack overflows ----
+
 extern "C" fn stack_overflow(task: TaskRef) -> ! {
-    panic!("stack overflow in task '{}'", TaskHandle(task).name());
+    panic!("stack overflow in task '{}'", peek(&task.name).unwrap_or_default());
+}
+
+/// Returns the content of `cell`. Unlike [`critical::with`], this is also possible in the handlers
+/// of faults, which are more urgent than any [`IRQ_CEILING`].
+fn peek<T: Copy>(cell: &CsCell<T>) -> T {
+    // SAFETY: interrupts are masked, and code that was interrupted by a fault does not continue
+    // before the handler returns.
+    cortex_m::interrupt::free(|_| cell.get(unsafe { Cs::new() }))
+}
+
+/// The region of the MPU that keeps the running task from writing to its stack guard. Of all that
+/// overlap, the one with the highest number counts, and no Cortex-M has less than 8 or none.
+const GUARD_REGION: u8 = 7;
+
+/// Selects [`GUARD_REGION`] when written to `MPU_RBAR` together with the address.
+const SELECT_REGION: usize = 1 << 4 | GUARD_REGION as usize;
+
+// Both in bytes, to be subtracted from `Tcb::stack_limit`.
+const CANARY_OFFSET: usize = 4 * (CORE_REGISTERS + 1);
+/// Results in the value of `MPU_RBAR` for the task.
+const GUARD_REGION_OFFSET: usize = 4 * RESERVED_WORDS + STACK_GUARD - SELECT_REGION;
+
+/// Where the context switch writes the position of the stack guard: `MPU_RBAR`, or if the chip has
+/// no MPU, and therefore no such register either, a variable that serves no other purpose.
+static GUARD_REGISTER: AtomicPtr<u32> = {
+    static UNUSED: AtomicU32 = AtomicU32::new(0);
+    AtomicPtr::new(UNUSED.as_ptr())
+};
+
+/// Makes the MPU, if there is one, protect the stack guard of the idle task, and of others from when
+/// they run for the first time.
+fn enable_stack_guard() {
+    const ENABLE: u32 = 1;
+    const USE_DEFAULT_MAP: u32 = 1 << 2;
+    /// Read-only (AP) and not executable (XN), but otherwise like the RAM around it: normal memory,
+    /// write-back, write and read allocate (TEX, C and B).
+    const ATTRIBUTES: u32 = 1 << 28 | 0b101 << 24 | 0b001 << 19 | 1 << 17 | 1 << 16;
+
+    // SAFETY: the type register always exists, and the others if it is not 0. The new region does
+    // not affect anything but the stack guards. Apart from that, everything can still be accessed
+    // as before.
+    unsafe {
+        let mpu = &*MPU::PTR;
+        let regions = mpu._type.read() >> 8 & 0xFF;
+        if STACK_GUARD == 0 || regions <= GUARD_REGION.into() {
+            return;
+        }
+        let size = STACK_GUARD.trailing_zeros() - 1;
+        let in_use = mpu.ctrl.read() & ENABLE != 0;
+        if in_use {
+            mpu.rnr.write(GUARD_REGION.into());
+            assert!(mpu.rasr.read() & ENABLE == 0, "the kernel needs region 7 of the MPU");
+        } else {
+            // They contain arbitrary values after a reset.
+            for region in 0..regions {
+                mpu.rnr.write(region);
+                mpu.rasr.write(0);
+            }
+        }
+        let limit = IDLE.stack_limit.load(Relaxed);
+        mpu.rbar.write(limit.wrapping_byte_sub(GUARD_REGION_OFFSET) as u32);
+        mpu.rasr.write(ATTRIBUTES | size << 1 | ENABLE);
+        if !in_use {
+            mpu.ctrl.write(USE_DEFAULT_MAP | ENABLE);
+        }
+        #[cfg(feature = "fault-handler")]
+        cortex_m::Peripherals::steal().SCB.enable(Exception::MemoryManagement);
+        GUARD_REGISTER.store(ptr::from_ref(&mpu.rbar).cast_mut().cast(), Relaxed);
+    }
+    cortex_m::asm::dsb();
+    cortex_m::asm::isb();
+}
+
+/// Panics if the stack of the running task has overflowed.
+///
+/// The kernel does this by itself at every context switch, and when a task writes to its
+/// [stack guard](crate::config::STACK_GUARD). The latter requires the default feature
+/// `fault-handler`. Without it, the processor raises `HardFault`, and the handler of the application
+/// should call this function:
+///
+/// ```ignore
+/// #[exception]
+/// unsafe fn HardFault(frame: &ExceptionFrame) -> ! {
+///     ucosiii::check_stack();
+///     panic!("{frame:?}")
+/// }
+/// ```
+#[doc(alias = "OSRedzoneHitHook")]
+pub fn check_stack() {
+    /// Set in CFSR if MMFAR contains the address that caused the fault.
+    const ADDRESS_VALID: u32 = 1 << 7;
+    /// Set in SHCSR while the context switch is in progress.
+    const PENDSV_ACTIVE: u32 = 1 << 10;
+
+    let task = peek(&SWITCH.current);
+    let limit = task.stack_limit.load(Relaxed);
+    if limit.is_null() {
+        // The kernel has not been started yet.
+        return;
+    }
+    let base = limit.wrapping_sub(RESERVED_WORDS) as usize;
+    // SAFETY: these registers can be read at any time without side effects, and the canary, which
+    // is below the stack of a task, can be read as well.
+    let (status, address, handlers, canary) = unsafe {
+        let scb = &*SCB::PTR;
+        let canary = limit.wrapping_byte_sub(CANARY_OFFSET).read_volatile();
+        (scb.cfsr.read(), scb.mmfar.read() as usize, scb.shcsr.read(), canary)
+    };
+    let guard_hit = status & ADDRESS_VALID != 0 && (base - STACK_GUARD..base).contains(&address);
+    // There is no address if the processor itself failed to save registers for an exception, but the
+    // stack pointer has moved nevertheless. During a context switch, which includes a check of its
+    // own, it may still be that of the previous task.
+    let switching = handlers & PENDSV_ACTIVE != 0;
+    let too_low = !switching && (psp::read() as usize) < base;
+    if guard_hit || too_low || canary != STACK_PAINT {
+        stack_overflow(task);
+    }
+}
+
+/// The MPU raises this when a task writes to its stack guard, or HardFault if interrupts are masked,
+/// as they are in parts of the kernel. That would do for both, but debuggers can stop the processor
+/// at HardFault, before the cause gets reported.
+///
+/// # Safety
+/// Only to be called by the processor.
+#[cfg(feature = "fault-handler")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn MemoryManagement() -> ! {
+    naked_asm!("b {}", sym HardFault)
+}
+
+/// All other faults lead here as well, unless the application has enabled their exceptions.
+///
+/// # Safety
+/// Only to be called by the processor.
+#[cfg(feature = "fault-handler")]
+#[unsafe(naked)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn HardFault() -> ! {
+    naked_asm!(
+        // Find out on which stack the processor has saved the registers.
+        "tst    lr, #4",
+        "ite    eq",
+        "mrseq  r0, msp",
+        "mrsne  r0, psp",
+        "b      {report}",
+        report = sym report_fault,
+    )
+}
+
+#[cfg(feature = "fault-handler")]
+extern "C" fn report_fault(registers: *const [u32; 8]) -> ! {
+    check_stack();
+    // SAFETY: the processor has saved r0 to r3, r12, lr, pc and xpsr there, and the status can be
+    // read at any time.
+    let ([.., pc, _xpsr], status) = unsafe { (registers.read(), (*SCB::PTR).cfsr.read()) };
+    panic!("fault at {pc:#010x}, CFSR {status:#010x}");
 }
 
 // ---- Startup ----
 
 /// The idle task runs nothing but the loop in [`start_without_tick`], so its stack only has to
 /// hold its context, of which the processor saves 8 words.
-static IDLE_STACK: Stack<{ GUARD_WORDS + 8 }> = Stack::new();
+static IDLE_STACK: Stack<{ (RESERVED_WORDS + 8).next_multiple_of(2) }> = Stack::new();
 
 /// Starts multitasking, with SysTick providing [`TICK_HZ`] ticks per second.
 ///
@@ -299,8 +477,9 @@ pub fn start_without_tick() -> ! {
 
     // SAFETY: only the kernel uses this exception.
     unsafe { cortex_m::Peripherals::steal().SCB.set_priority(SystemHandler::PendSV, 0xFF) };
-    // SAFETY: this happens only once, as checked above.
-    let idle_stack = unsafe { IDLE_STACK.prepare(&IDLE) };
+    // SAFETY: this happens only once, as checked above, and the process stack is not in use yet.
+    unsafe { psp::write(IDLE_STACK.prepare(&IDLE) as u32) };
+    enable_stack_guard();
     critical::with(kernel::start);
 
     // From here on, this is the idle task. Interrupt handlers continue on the stack used so far,
@@ -309,7 +488,6 @@ pub fn start_without_tick() -> ! {
     // SAFETY: the loop does not use the stack, and the context switch preserves its registers.
     unsafe {
         asm!(
-            "msr  PSP, {stack}",
             // Selects the process stack, and clears the flag which says that the FPU is in use.
             "msr  CONTROL, {control}",
             "isb",
@@ -318,7 +496,6 @@ pub fn start_without_tick() -> ! {
             "dsb",
             "wfi",
             "b    2b",
-            stack = in(reg) idle_stack,
             control = in(reg) 2,
             options(noreturn),
         )

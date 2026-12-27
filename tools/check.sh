@@ -37,8 +37,9 @@ step cargo doc --no-deps
 step cargo doc --no-deps --target thumbv7em-none-eabihf
 
 step cargo test
-step env UCOSIII_PRIORITY_LEVELS=256 UCOSIII_TICK_HZ=100 UCOSIII_TIME_SLICE=3 cargo test
-step env UCOSIII_PRIORITY_LEVELS=40 UCOSIII_TICK_HZ=32768 cargo test
+step env UCOSIII_PRIORITY_LEVELS=256 UCOSIII_TICK_HZ=100 UCOSIII_TIME_SLICE=3 \
+    UCOSIII_STACK_GUARD=0 cargo test
+step env UCOSIII_PRIORITY_LEVELS=40 UCOSIII_TICK_HZ=32768 UCOSIII_STACK_GUARD=256 cargo test
 
 for ceiling in 0 64; do
     export UCOSIII_IRQ_CEILING=$ceiling
@@ -49,6 +50,17 @@ for ceiling in 0 64; do
     step in_dir qemu env MACHINE=mps2-an500 cargo test --release
 done
 unset UCOSIII_IRQ_CEILING
+
+# Everything that matters to the detection of stack overflows.
+step in_dir qemu env MPU=no cargo test --release --target thumbv7m-none-eabi
+step in_dir qemu env MPU=no cargo test --release
+step in_dir qemu env MPU=no MACHINE=mps2-an500 cargo test --release
+for guard in 0 128; do
+    step in_dir qemu env UCOSIII_STACK_GUARD=$guard cargo test --release
+done
+step in_dir qemu cargo clippy --no-default-features --all-targets -- -D warnings
+step in_dir qemu cargo test --no-default-features --release
+
 step in_dir qemu cargo bench
 step in_dir examples/stm32f401 cargo build --release
 

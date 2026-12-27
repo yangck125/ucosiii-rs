@@ -2,10 +2,16 @@
 
 #![allow(unsafe_code)]
 
-use core::{cell::UnsafeCell, fmt, mem::MaybeUninit, ptr, sync::atomic::Ordering::Relaxed};
+use core::{
+    cell::UnsafeCell,
+    fmt,
+    mem::{MaybeUninit, offset_of},
+    ptr,
+    sync::atomic::Ordering::Relaxed,
+};
 
 use crate::{
-    config::{MIN_STACK_WORDS, PRIORITY_LEVELS},
+    config::{MIN_STACK_WORDS, PRIORITY_LEVELS, STACK_GUARD},
     critical,
     error::{Error, Result},
     kernel, port,
@@ -17,14 +23,57 @@ pub(crate) const STACK_PAINT: u32 = 0xA5A5_A5A5;
 
 /// Stack memory. The alignment is what the Arm procedure call standard asks for.
 #[repr(C, align(8))]
-pub(crate) struct Stack<const WORDS: usize>(UnsafeCell<[MaybeUninit<u32>; WORDS]>);
+pub(crate) struct Stack<const WORDS: usize>(UnsafeCell<StackMemory<WORDS>>);
+
+#[repr(C)]
+struct StackMemory<const WORDS: usize> {
+    /// The MPU can only protect an area that is aligned to its size.
+    _align: [<AlignTo<STACK_GUARD> as Align>::Unit; 0],
+    guard: [MaybeUninit<u32>; GUARD_WORDS],
+    words: [MaybeUninit<u32>; WORDS],
+}
+
+const GUARD_WORDS: usize = STACK_GUARD / 4;
+
+// The context switch derives the position of the guard from that of the stack.
+const _: () = assert!(offset_of!(StackMemory<1>, words) == STACK_GUARD);
+
+/// `repr(align(…))` only accepts literals, so this finds the type that has it for a constant.
+trait Align {
+    type Unit;
+}
+
+struct AlignTo<const BYTES: usize>;
+
+impl Align for AlignTo<0> {
+    type Unit = ();
+}
+
+macro_rules! impl_align {
+    ($($bytes:literal)*) => { $(
+        const _: () = {
+            #[repr(align($bytes))]
+            pub struct Unit;
+
+            impl Align for AlignTo<$bytes> {
+                type Unit = Unit;
+            }
+        };
+    )* };
+}
+
+impl_align! { 32 64 128 256 }
 
 // SAFETY: only accessed through raw pointers, by whoever has claimed it.
 unsafe impl<const WORDS: usize> Sync for Stack<WORDS> {}
 
 impl<const WORDS: usize> Stack<WORDS> {
     pub const fn new() -> Self {
-        Stack(UnsafeCell::new([MaybeUninit::uninit(); WORDS]))
+        Stack(UnsafeCell::new(StackMemory {
+            _align: [],
+            guard: [MaybeUninit::uninit(); GUARD_WORDS],
+            words: [MaybeUninit::uninit(); WORDS],
+        }))
     }
 
     /// Prepares the stack for use by `tcb` and returns its end.
@@ -32,12 +81,13 @@ impl<const WORDS: usize> Stack<WORDS> {
     /// # Safety
     /// The stack must not be in use, and `tcb` must be dormant.
     pub unsafe fn prepare(&'static self, tcb: &Tcb) -> *mut u32 {
-        let base = self.0.get().cast::<u32>();
-        for i in 0..WORDS {
+        let start = self.0.get().cast::<u32>();
+        for i in 0..GUARD_WORDS + WORDS {
             // SAFETY: in bounds, and nobody else is using the memory.
-            unsafe { base.add(i).write(STACK_PAINT) };
+            unsafe { start.add(i).write(STACK_PAINT) };
         }
-        tcb.stack_limit.store(base.wrapping_add(port::GUARD_WORDS), Relaxed);
+        let base = start.wrapping_add(GUARD_WORDS);
+        tcb.stack_limit.store(base.wrapping_add(port::RESERVED_WORDS), Relaxed);
         base.wrapping_add(WORDS)
     }
 }
@@ -105,9 +155,7 @@ impl<const STACK_WORDS: usize> Task<STACK_WORDS> {
         if port::in_isr() {
             return Err(Error::InIsr);
         }
-        if usize::from(priority) >= PRIORITY_LEVELS {
-            return Err(Error::InvalidPriority);
-        }
+        check_priority(priority)?;
         if critical::with(|cs| self.tcb.in_use.replace(cs, true)) {
             return Err(Error::InUse);
         }
@@ -128,6 +176,10 @@ impl<const STACK_WORDS: usize> Task<STACK_WORDS> {
         critical::with(|cs| kernel::activate(cs, &self.tcb, name, priority));
         Ok(TaskHandle(&self.tcb))
     }
+}
+
+fn check_priority(priority: u8) -> Result<()> {
+    if usize::from(priority) < PRIORITY_LEVELS { Ok(()) } else { Err(Error::InvalidPriority) }
 }
 
 /// Where every task starts.
@@ -161,9 +213,19 @@ impl TaskHandle {
     }
 
     /// Returns the priority at which the task runs at the moment. It is more urgent than the one
-    /// given to [`Task::spawn`] while the task owns a mutex that a more urgent task waits for.
+    /// that the task was given while it owns a mutex that a more urgent task waits for.
     pub fn priority(&self) -> u8 {
         critical::with(|cs| self.0.priority.get(cs))
+    }
+
+    /// Changes the priority given to [`Task::spawn`], and returns the previous one.
+    ///
+    /// If this makes another task the most urgent one that is ready, that one runs immediately. What
+    /// the task has inherited through a mutex is not affected.
+    #[doc(alias = "OSTaskChangePrio")]
+    pub fn set_priority(&self, priority: u8) -> Result<u8> {
+        check_priority(priority)?;
+        kernel::set_priority(self.0, priority)
     }
 
     /// Returns what the task is doing.
@@ -192,17 +254,51 @@ impl TaskHandle {
         kernel::resume(self.0)
     }
 
-    /// Makes a task that is in [`delay`](crate::time::delay) return from it immediately.
+    /// Makes a task that is in [`delay`](crate::time::delay) return from it immediately, as if the
+    /// time was over.
     #[doc(alias = "OSTimeDlyResume")]
     pub fn cancel_delay(&self) -> Result<()> {
         kernel::cancel_delay(self.0)
     }
 
+    /// Makes the call in which the task is waiting fail with [`Error::Cancelled`], no matter what it
+    /// is waiting for. If it is not waiting, this happens to the next call that would have to.
+    ///
+    /// This is how to ask a task to end, if it returns when a call fails:
+    ///
+    /// ```no_run
+    /// use ucosiii::{sync::Queue, task::Task};
+    ///
+    /// static ECHO: Task<256> = Task::new();
+    /// static KEYS: Queue<u8, 16> = Queue::new();
+    ///
+    /// fn echo() -> ucosiii::Result<()> {
+    ///     loop {
+    ///         let key = KEYS.recv()?;
+    ///         // process it
+    ///     }
+    /// }
+    ///
+    /// let task = ECHO.spawn("echo", 5, echo).unwrap();
+    /// task.cancel_wait().unwrap();
+    /// ```
+    ///
+    /// The task still gets what is available without waiting: in this example, it processes the keys
+    /// that are in the queue already.
+    #[doc(alias = "OSSemPendAbort")]
+    #[doc(alias = "OSMutexPendAbort")]
+    #[doc(alias = "OSQPendAbort")]
+    #[doc(alias = "OSFlagPendAbort")]
+    pub fn cancel_wait(&self) -> Result<()> {
+        kernel::cancel_wait(self.0)
+    }
+
     /// Stops the task for good. If it is the calling task, this does not return.
     ///
-    /// Prefer to let tasks end by returning. Stopping one from the outside does not drop the
-    /// values on its stack, and for that reason it cannot be spawned again. A task that owns a
-    /// mutex cannot be deleted, because it may have been interrupted while modifying the data.
+    /// Prefer to let tasks end by returning, see [`cancel_wait`](Self::cancel_wait). Stopping one
+    /// from the outside does not drop the values on its stack, and for that reason it cannot be
+    /// spawned again. A task that owns a mutex cannot be deleted, because it may have been
+    /// interrupted while modifying the data.
     #[doc(alias = "OSTaskDel")]
     pub fn delete(&self) -> Result<()> {
         kernel::delete(self.0)
@@ -219,7 +315,7 @@ impl TaskHandle {
     /// enough to choose a suitable size.
     #[doc(alias = "OSTaskStkChk")]
     pub fn stack_unused(&self) -> usize {
-        let base = self.0.stack_limit.load(Relaxed).wrapping_sub(port::GUARD_WORDS);
+        let base = self.0.stack_limit.load(Relaxed).wrapping_sub(port::RESERVED_WORDS);
         let mut unused = 0;
         // SAFETY: a handle implies that the stack was prepared. The initial context at its end
         // is not painted, so this stays in bounds. The task may be using the memory, hence the

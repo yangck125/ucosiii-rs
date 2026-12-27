@@ -209,6 +209,9 @@ pub(crate) fn begin_wait(
         return Err(Error::WouldBlock);
     }
     let task = caller_may_wait(cs, outer)?;
+    if task.cancelled.replace(cs, false) {
+        return Err(Error::Cancelled);
+    }
     task.set_outcome(Outcome::Pending);
     transition(cs, task, State::Ready, state);
     if let Some(ticks) = timeout {
@@ -266,6 +269,20 @@ pub(crate) fn cancel_delay(task: TaskRef) -> Result<()> {
         let State::Sleeping = task.state.get(cs) else { return Err(Error::NotDelayed) };
         end_wait(cs, task, Outcome::Done);
         reschedule(cs);
+        Ok(())
+    })
+}
+
+/// Makes the wait of `task` fail, or the next one if it is not waiting at the moment.
+pub(crate) fn cancel_wait(task: TaskRef) -> Result<()> {
+    critical::with(|cs| {
+        check_active(cs, task)?;
+        if let State::Ready = task.state.get(cs) {
+            task.cancelled.set(cs, true);
+        } else {
+            end_wait(cs, task, Outcome::Cancelled);
+            reschedule(cs);
+        }
         Ok(())
     })
 }
@@ -346,8 +363,20 @@ pub(crate) fn activate(cs: Cs<'_>, task: TaskRef, name: &'static str, priority: 
     task.base_priority.set(cs, priority);
     task.priority.set(cs, priority);
     task.time_slice.set(cs, TIME_SLICE);
+    task.cancelled.set(cs, false);
     transition(cs, task, State::Dormant, State::Ready);
     reschedule(cs);
+}
+
+/// Returns the previous base priority. The caller must make sure that the new one is valid.
+pub(crate) fn set_priority(task: TaskRef, priority: u8) -> Result<u8> {
+    critical::with(|cs| {
+        check_active(cs, task)?;
+        let previous = task.base_priority.replace(cs, priority);
+        update_priority(cs, task);
+        reschedule(cs);
+        Ok(previous)
+    })
 }
 
 pub(crate) fn suspend(task: TaskRef) -> Result<()> {

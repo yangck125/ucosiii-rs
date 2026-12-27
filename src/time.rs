@@ -25,7 +25,8 @@ pub fn now() -> Ticks {
 /// periods by up to one period. A delay of 0 returns immediately.
 ///
 /// Another task can cut the delay short with
-/// [`TaskHandle::cancel_delay`](crate::task::TaskHandle::cancel_delay).
+/// [`TaskHandle::cancel_delay`](crate::task::TaskHandle::cancel_delay), or make it fail with
+/// [`TaskHandle::cancel_wait`](crate::task::TaskHandle::cancel_wait).
 #[doc(alias = "OSTimeDly")]
 #[doc(alias = "OSTimeDlyHMSM")]
 pub fn delay(ticks: Ticks) -> Result<()> {

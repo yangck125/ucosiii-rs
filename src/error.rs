@@ -7,6 +7,8 @@ use core::fmt;
 pub enum Error {
     /// The timeout expired.
     Timeout,
+    /// [`TaskHandle::cancel_wait`](crate::task::TaskHandle::cancel_wait) was called for the task.
+    Cancelled,
     /// A `try_` call could not complete immediately.
     WouldBlock,
     /// The call is not allowed in an interrupt handler.
@@ -44,6 +46,7 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Error::Timeout => "timed out",
+            Error::Cancelled => "the wait was cancelled",
             Error::WouldBlock => "would block",
             Error::InIsr => "not allowed in an interrupt handler",
             Error::InCriticalSection => "cannot wait with interrupts masked",

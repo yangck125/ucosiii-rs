@@ -323,3 +323,59 @@ fn suspended_task_can_receive_mutex() {
         assert_eq!(*DATA.lock().unwrap(), 7);
     });
 }
+
+/// When the priority of a task changes, so does what others have inherited from it, but not what it
+/// has inherited itself.
+#[test]
+fn changes_of_priority_are_inherited() {
+    static DATA: [Mutex<()>; 2] = [const { Mutex::new(()) }; 2];
+    static RELEASE: Semaphore = Semaphore::new(0);
+    static TASKS: [Task<256>; 3] = [const { Task::new() }; 3];
+    static ENDED: StdMutex<Vec<(&str, u8)>> = StdMutex::new(vec![]);
+    fn end(name: &'static str) {
+        ENDED.lock().unwrap().push((name, my_priority()));
+    }
+    sim::run(1, || {
+        // Each of them waits for the previous one.
+        let low = TASKS[0].spawn("low", 15, || {
+            let guard = DATA[0].lock().unwrap();
+            RELEASE.wait().unwrap();
+            drop(guard);
+            end("low");
+        });
+        delay(1).unwrap();
+        let middle = TASKS[1].spawn("middle", 12, || {
+            let guard = DATA[1].lock().unwrap();
+            drop(DATA[0].lock().unwrap());
+            drop(guard);
+            end("middle");
+        });
+        delay(1).unwrap();
+        let high = TASKS[2].spawn("high", 8, || {
+            drop(DATA[1].lock().unwrap());
+            end("high");
+        });
+        delay(1).unwrap();
+
+        let tasks = [low, middle, high].map(Result::unwrap);
+        let [low, middle, high] = tasks;
+        let priorities = move || {
+            sim::audit(&tasks);
+            tasks.map(|task| task.priority())
+        };
+        assert_eq!(priorities(), [8, 8, 8]);
+        assert_eq!(high.set_priority(6), Ok(8));
+        assert_eq!(priorities(), [6, 6, 6]);
+        assert_eq!(high.set_priority(13), Ok(6));
+        assert_eq!(priorities(), [12, 12, 13]);
+        assert_eq!(middle.set_priority(14), Ok(12));
+        assert_eq!(priorities(), [13, 13, 13]);
+        assert_eq!(low.set_priority(3), Ok(15));
+        assert_eq!(priorities(), [3, 13, 13]);
+        assert_eq!(low.set_priority(16), Ok(3));
+        assert_eq!(priorities(), [13, 13, 13]);
+        RELEASE.signal().unwrap();
+        delay(1).unwrap();
+        assert_eq!(*ENDED.lock().unwrap(), [("high", 13), ("middle", 14), ("low", 16)]);
+    });
+}

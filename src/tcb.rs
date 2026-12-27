@@ -84,6 +84,8 @@ pub(crate) enum Outcome {
     Done,
     /// The timeout expired first.
     TimedOut,
+    /// Another task or an interrupt handler has put an end to it.
+    Cancelled,
 }
 
 #[repr(C)]
@@ -114,6 +116,8 @@ pub(crate) struct Tcb {
     pub base_priority: CsCell<u8>,
     /// How many times the task has been suspended without being resumed.
     pub suspended: CsCell<u8>,
+    /// Whether the next wait is to be cancelled.
+    pub cancelled: CsCell<bool>,
     /// Whether a task occupies the storage. Outlives the task if it did not finish by itself.
     pub in_use: CsCell<bool>,
     /// An [`Outcome`]. Atomic because the task reads its own without taking the kernel lock.
@@ -137,6 +141,7 @@ impl Tcb {
             priority: CsCell::new(0),
             base_priority: CsCell::new(0),
             suspended: CsCell::new(0),
+            cancelled: CsCell::new(false),
             in_use: CsCell::new(false),
             outcome: AtomicU8::new(Outcome::Pending as u8),
         }
@@ -171,12 +176,14 @@ impl Tcb {
     pub fn outcome(&self) -> Result<()> {
         const DONE: u8 = Outcome::Done as u8;
         const TIMED_OUT: u8 = Outcome::TimedOut as u8;
+        const CANCELLED: u8 = Outcome::Cancelled as u8;
         loop {
             // The context switch away from this task happens here at the latest.
             port::barrier();
             match self.outcome.load(Relaxed) {
                 DONE => return Ok(()),
                 TIMED_OUT => return Err(Error::Timeout),
+                CANCELLED => return Err(Error::Cancelled),
                 _ => {}
             }
         }

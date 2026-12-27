@@ -7,16 +7,16 @@
 //! - [`pend_switch`], which requests a switch to `SWITCH.next` that takes place as soon as no
 //!   interrupt handler is active and interrupts are not masked, and [`barrier`], which returns
 //!   after that has happened;
-//! - [`init_context`] and [`GUARD_WORDS`], to set up the stack of a new task.
+//! - [`init_context`] and [`RESERVED_WORDS`], to set up the stack of a new task.
 
 #[cfg(all(target_arch = "arm", target_os = "none"))]
 mod armv7m;
 #[cfg(all(target_arch = "arm", target_os = "none", feature = "systick"))]
 pub use armv7m::start;
 #[cfg(all(target_arch = "arm", target_os = "none"))]
-pub use armv7m::start_without_tick;
-#[cfg(all(target_arch = "arm", target_os = "none"))]
 pub(crate) use armv7m::*;
+#[cfg(all(target_arch = "arm", target_os = "none"))]
+pub use armv7m::{check_stack, start_without_tick};
 
 #[cfg(not(target_os = "none"))]
 pub mod sim;

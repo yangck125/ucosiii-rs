@@ -8,8 +8,11 @@
 //! | [`Mutex`], [`ReentrantMutex`] | yes | no |
 //!
 //! Waiting tasks are served in order of priority, and first come, first served within the same
-//! priority. All objects are meant to be `static`: calls that may wait take `&'static self`,
-//! which is what allows the kernel to refer to them without allocation or reference counting.
+//! priority. A wait fails if its timeout expires, or if somebody
+//! [cancels](crate::task::TaskHandle::cancel_wait) it.
+//!
+//! All objects are meant to be `static`: calls that may wait take `&'static self`, which is what
+//! allows the kernel to refer to them without allocation or reference counting.
 
 mod flags;
 mod mutex;

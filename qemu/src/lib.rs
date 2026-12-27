@@ -8,8 +8,12 @@ use core::{
     panic::PanicInfo,
 };
 
-use cortex_m::{Peripherals, asm, interrupt::InterruptNumber, peripheral::NVIC};
-use cortex_m_rt::{ExceptionFrame, exception};
+use cortex_m::{
+    Peripherals, asm,
+    interrupt::InterruptNumber,
+    peripheral::{MPU, NVIC},
+};
+use cortex_m_rt::exception;
 use cortex_m_semihosting::{
     debug::{self, EXIT_FAILURE, EXIT_SUCCESS},
     hprintln,
@@ -22,32 +26,42 @@ pub fn succeed() -> ! {
     unreachable!()
 }
 
-static EXPECTED_PANIC: Mutex<Cell<Option<&str>>> = Mutex::new(Cell::new(None));
+type Expectation = (&'static str, fn() -> !);
+static EXPECTED_PANIC: Mutex<Cell<Option<Expectation>>> = Mutex::new(Cell::new(None));
 
-/// From now on, a panic with exactly this message means that the test has passed.
+/// From now on, a panic whose message begins like this means that the test has passed.
 pub fn expect_panic(message: &'static str) {
-    critical_section::with(|cs| EXPECTED_PANIC.borrow(cs).set(Some(message)));
+    expect_panic_then(message, succeed);
+}
+
+/// From now on, a panic whose message begins like this leads to a call of `then`.
+pub fn expect_panic_then(message: &'static str, then: fn() -> !) {
+    critical_section::with(|cs| EXPECTED_PANIC.borrow(cs).set(Some((message, then))));
 }
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
-    /// What is left of the expected message.
+    /// What is left of the expected beginning of the message.
     struct Expected(&'static str);
 
     impl Write for Expected {
         fn write_str(&mut self, text: &str) -> fmt::Result {
-            self.0 = self.0.strip_prefix(text).ok_or(fmt::Error)?;
+            self.0 = match self.0.strip_prefix(text) {
+                Some(rest) => rest,
+                None if text.starts_with(self.0) => "",
+                None => return Err(fmt::Error),
+            };
             Ok(())
         }
     }
 
     cortex_m::interrupt::disable();
-    let expected = critical_section::with(|cs| EXPECTED_PANIC.borrow(cs).get());
-    if let Some(message) = expected {
+    let expected = critical_section::with(|cs| EXPECTED_PANIC.borrow(cs).take());
+    if let Some((message, then)) = expected {
         let mut rest = Expected(message);
         if write!(rest, "{}", info.message()).is_ok() && rest.0.is_empty() {
             hprintln!("panicked as expected: {}", message);
-            debug::exit(EXIT_SUCCESS);
+            then()
         }
     }
     hprintln!("{}", info);
@@ -55,9 +69,12 @@ fn panic(info: &PanicInfo) -> ! {
     loop {}
 }
 
+/// What an application needs if it does without the handler of the kernel.
+#[cfg(not(feature = "fault-handler"))]
 #[exception]
-unsafe fn HardFault(frame: &ExceptionFrame) -> ! {
-    panic!("{frame:?}");
+unsafe fn HardFault(frame: &cortex_m_rt::ExceptionFrame) -> ! {
+    ucosiii::check_stack();
+    panic!("fault at {:#010x}", frame.pc());
 }
 
 /// Interrupts of the emulated chips.
@@ -153,6 +170,12 @@ pub mod timer {
         write(0, CONTROL, 1 | 1 << 3);
         cortex_m::asm::dsb();
     }
+}
+
+/// Whether the processor has an MPU. The script that runs QEMU can remove it.
+pub fn has_mpu() -> bool {
+    // SAFETY: the register always exists.
+    unsafe { (*MPU::PTR)._type.read() != 0 }
 }
 
 /// Makes the FPU usable, no matter whether the ABI of the target involves it. Returns `false` if

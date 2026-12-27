@@ -43,6 +43,28 @@ pub const TIME_SLICE: u16 =
 pub const IRQ_CEILING: Option<NonZeroU8> =
     NonZeroU8::new(setting(option_env!("UCOSIII_IRQ_CEILING"), 0, 0, u8::MAX as u32) as u8);
 
+/// Size in bytes of the area in front of every stack that catches overflows: 32, 64, 128, 256, or 0
+/// for none. `UCOSIII_STACK_GUARD`, default 32.
+///
+/// While a task is running, the MPU does not let anything write to this area, so a stack that
+/// overflows causes a panic before other data gets overwritten. Without an MPU, the kernel only
+/// notices the overflow at the next context switch, and the area is of little use.
+///
+/// The area adds to the size given to [`Task`](crate::task::Task), and determines its alignment.
+/// With a larger one, it is less likely that something skips it: a function that has large local
+/// variables and does not write to all of them, or an interrupt, which saves up to 104 bytes if the
+/// task uses the FPU. The latter cannot skip 128 bytes.
+///
+/// The kernel uses region 7 of the MPU for this. An application can use the others, but has to
+/// enable the MPU before it starts the kernel, and must not access its registers afterwards unless
+/// interrupts are masked.
+#[doc(alias = "OS_CFG_TASK_STK_REDZONE_EN")]
+#[doc(alias = "OS_CFG_TASK_STK_REDZONE_DEPTH")]
+pub const STACK_GUARD: usize = match setting(option_env!("UCOSIII_STACK_GUARD"), 32, 0, 256) {
+    size @ (0 | 32 | 64 | 128 | 256) => size as usize,
+    _ => panic!("UCOSIII_STACK_GUARD must be 0, 32, 64, 128 or 256"),
+};
+
 /// Smallest stack, in 32-bit words, that [`Task`](crate::task::Task) accepts.
 ///
 /// This only catches mistakes. A task that does nothing but wait uses about 30 words, plus another

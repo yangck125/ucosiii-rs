@@ -2,8 +2,8 @@
 //!
 //! After every one of these interrupts, the internal data of the kernel is checked. The tasks
 //! check what they can see from the outside: mutual exclusion, that no signal or message is lost
-//! or taken twice, that nobody waits for something that has happened already, and that neither
-//! timeouts nor timers are early.
+//! or taken twice, that nobody waits for something that has happened already, that neither
+//! timeouts nor timers are early, and that no wait fails for no reason.
 //!
 //! Every run is determined by a seed, which is part of the output if the test fails. Set
 //! `STRESS_SEEDS` to a range such as `0..1000` for more runs.
@@ -30,7 +30,7 @@ const WORKERS: usize = 6;
 static WORKER_TASKS: [Task<256>; WORKERS] = [const { Task::new() }; WORKERS];
 /// These get deleted while they are doing something.
 static VICTIM_TASKS: [Task<256>; 8] = [const { Task::new() }; 8];
-static TIMER_TASK: Task<256> = Task::new();
+static TIMER_TASKS: [Task<256>; 2] = [const { Task::new() }; 2];
 
 static SEMAPHORES: [Semaphore; 2] = [const { Semaphore::new(0) }; 2];
 /// How often each semaphore was signalled minus how often it was taken.
@@ -75,6 +75,10 @@ static PERIODS: AtomicU32 = AtomicU32::new(0);
 static FULL: Queue<u32, 1> = Queue::new();
 static EMPTY: Pool<u32, 1> = Pool::new([0]);
 const NEVER: Until = Until::any(1 << 31);
+
+/// How often a wait was cancelled minus how often a task has noticed. That can be less often, as a
+/// task which is not waiting only remembers one.
+static CANCELLED: AtomicU32 = AtomicU32::new(0);
 
 /// Tells the workers to finish.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -132,8 +136,10 @@ fn use_pooled(user: usize, mut value: Pooled<usize>, random: &mut Random, work: 
     assert_eq!(*value, user, "somebody else has used the value");
     *value = IN_QUEUE;
     // Fails if the queue is full. Then the value has to come back.
+    let start = now();
     let ticks = if user == HANDLER { 0 } else { random.below(4) as u32 };
     if let Err(error) = PASSED_ON.send_timeout(value, ticks) {
+        check_failure(error.error, start, ticks);
         let mut value = error.message;
         assert_eq!(*value, IN_QUEUE);
         *value = NOBODY;
@@ -145,7 +151,7 @@ fn return_to_pool(mut value: Pooled<usize>) {
     *value = NOBODY;
 }
 
-// ---- Workers ----
+// ---- What all tasks other than the main task do ----
 
 /// Checks that a wait which began at `start` did not time out early, and that a call without a
 /// timeout did not wait. A timeout can be noticed late, as the task may not get to run.
@@ -155,9 +161,33 @@ fn check_failure(error: Error, start: Ticks, ticks: Ticks) {
             let elapsed = now().wrapping_sub(start);
             assert!(ticks > 0 && elapsed >= ticks, "{elapsed} instead of {ticks}");
         }
+        Error::Cancelled => {
+            assert!(ticks > 0, "a call that cannot wait was cancelled");
+            let expected = CANCELLED.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1));
+            assert!(expected.is_ok(), "nobody has cancelled the wait");
+        }
         error => assert_eq!((error, ticks), (Error::WouldBlock, 0)),
     }
 }
+
+/// A delay that may get cancelled.
+fn pause(ticks: Ticks) {
+    let start = now();
+    if let Err(error) = delay(ticks) {
+        assert_eq!(error, Error::Cancelled);
+        check_failure(error, start, ticks);
+    }
+}
+
+fn run_timers() {
+    loop {
+        let error = timer::run().unwrap_err();
+        assert_eq!(error, Error::Cancelled);
+        check_failure(error, now(), Ticks::MAX);
+    }
+}
+
+// ---- Workers ----
 
 fn work(id: usize, mut random: Random) {
     let me = task::current().unwrap();
@@ -165,8 +195,8 @@ fn work(id: usize, mut random: Random) {
         assert_eq!(task::current(), Some(me), "the wrong task is running");
         let start = now();
         let ticks = random.below(6) as u32;
-        match random.below(20) {
-            0 => delay(ticks).unwrap(),
+        match random.below(21) {
+            0 => pause(ticks),
             1 | 2 => {
                 let i = random.below(2);
                 match SEMAPHORES[i].wait_timeout(ticks) {
@@ -188,16 +218,22 @@ fn work(id: usize, mut random: Random) {
                 assert_eq!(task::current(), Some(me));
                 drop(lock);
             }
-            8 => {
-                let outer = REENTRANT.lock().unwrap();
-                let before = outer.load(Relaxed);
-                {
-                    let inner = REENTRANT.lock().unwrap();
-                    inner.store(before + 1, Relaxed);
-                    sim::tick();
+            8 => match REENTRANT.lock() {
+                Ok(outer) => {
+                    let before = outer.load(Relaxed);
+                    {
+                        // Does not wait, and therefore cannot be cancelled.
+                        let inner = REENTRANT.lock().unwrap();
+                        inner.store(before + 1, Relaxed);
+                        sim::tick();
+                    }
+                    assert_eq!(outer.load(Relaxed), before + 1);
                 }
-                assert_eq!(outer.load(Relaxed), before + 1);
-            }
+                Err(error) => {
+                    assert_eq!(error, Error::Cancelled);
+                    check_failure(error, start, Ticks::MAX);
+                }
+            },
             9 => task::yield_now().unwrap(),
             10 => me.set_time_slice(random.below(4) as u16),
             11 | 12 => {
@@ -212,7 +248,7 @@ fn work(id: usize, mut random: Random) {
             }
             13 => match POOL.get_timeout(ticks) {
                 Ok(value) => use_pooled(id, value, &mut random, |random| match random.below(3) {
-                    0 => delay(1).unwrap(),
+                    0 => pause(1),
                     1 => sim::tick(),
                     _ => {}
                 }),
@@ -225,6 +261,7 @@ fn work(id: usize, mut random: Random) {
             15 | 16 => wait_for_flags(id, &mut random, ticks),
             17 => change_flags(&mut random),
             18 => use_timer(&mut random),
+            19 => _ = me.set_priority(random_priority(&mut random)).unwrap(),
             // Ends this task. The main task will start another one.
             _ if random.below(4) == 0 => return,
             _ => sim::tick(),
@@ -244,7 +281,7 @@ fn use_mutexes(id: usize, random: &mut Random) {
         let start = now();
         let ticks = random.below(8) as u32;
         match random.below(5) {
-            0 => delay(1).unwrap(),
+            0 => pause(1),
             1 => sim::tick(),
             2 if !guards.is_empty() => release(guards.swap_remove(random.below(guards.len()))),
             _ => match MUTEXES[random.below(3)].lock_timeout(ticks) {
@@ -313,6 +350,12 @@ fn interfere(random: &mut Random, tasks: &[TaskHandle]) {
         17 => _ = PASSED_ON.try_recv().map(return_to_pool),
         18 | 19 => change_flags(random),
         20 => use_timer(random),
+        21 => _ = random.pick(tasks).set_priority(random_priority(random)),
+        22 | 23 => {
+            if random.pick(tasks).cancel_wait().is_ok() {
+                CANCELLED.fetch_add(1, Relaxed);
+            }
+        }
         _ => {}
     }
 }
@@ -330,25 +373,39 @@ fn check_conditions(workers: &[TaskHandle]) {
 
 // ---- The main task ----
 
+/// The main task is more urgent, and has a priority of 1.
+fn random_priority(random: &mut Random) -> u8 {
+    5 + random.below(4) as u8
+}
+
 fn spawn_worker(id: usize, random: &mut Random) -> TaskHandle {
-    let priority = 5 + random.below(4) as u8;
+    let priority = random_priority(random);
     let seed = random.below(1 << 30) as u32;
     WORKER_TASKS[id].spawn("worker", priority, move || work(id, Random::new(seed))).unwrap()
 }
 
 fn spawn_victim(i: usize, random: &mut Random) -> TaskHandle {
     let kind = random.below(8);
-    let priority = 5 + random.below(4) as u8;
-    let task = VICTIM_TASKS[i].spawn("victim", priority, move || {
+    let task = VICTIM_TASKS[i].spawn("victim", random_priority(random), move || {
         loop {
-            match kind {
-                0 => delay(1000).unwrap(),
-                1 | 2 => while !matches!(REENTRANT.lock_timeout(3), Err(Error::Timeout)) {},
-                3 => task::yield_now().unwrap(),
-                4 => assert_eq!(FULL.send_timeout(1, 3).unwrap_err().error, Error::Timeout),
-                5 => assert_eq!(EMPTY.get_timeout(3).err(), Some(Error::Timeout)),
-                6 => assert_eq!(FLAGS.wait_timeout(NEVER, 3), Err(Error::Timeout)),
-                _ => sim::tick(),
+            let start = now();
+            let result = match kind {
+                0 => {
+                    pause(1000);
+                    continue;
+                }
+                1 | 2 => REENTRANT.lock_timeout(3).map(drop),
+                3 => task::yield_now(),
+                4 => Err(FULL.send_timeout(1, 3).unwrap_err().error),
+                5 => Err(EMPTY.get_timeout(3).err().unwrap()),
+                6 => Err(FLAGS.wait_timeout(NEVER, 3).unwrap_err()),
+                _ => {
+                    sim::tick();
+                    Ok(())
+                }
+            };
+            if let Err(error) = result {
+                check_failure(error, start, 3);
             }
         }
     });
@@ -375,7 +432,8 @@ fn run(seed: u32) {
         STOP.store(false, Relaxed);
         SEMAPHORES.iter().for_each(|semaphore| semaphore.set(0).unwrap());
         let counters = [&BALANCE[..], &SENT[..]].into_iter().flatten();
-        counters.chain([&CALLS, &EXPECTED_CALLS, &PERIODS]).for_each(|n| n.store(0, Relaxed));
+        let more = [&CALLS, &EXPECTED_CALLS, &PERIODS, &CANCELLED];
+        counters.chain(more).for_each(|n| n.store(0, Relaxed));
         CONDITIONS.iter().for_each(|condition| *condition.lock().unwrap() = None);
         FLAGS.clear(u32::MAX);
         while ORDERED.try_recv().is_ok() {}
@@ -386,8 +444,10 @@ fn run(seed: u32) {
             (0..VICTIM_TASKS.len()).map(|i| spawn_victim(i, &mut random)).collect();
         let mut tasks: Vec<_> = (0..WORKERS).map(|id| spawn_worker(id, &mut random)).collect();
         tasks.extend(&victims);
-        let service = TIMER_TASK.spawn("timers", 4 + random.below(5) as u8, timer::run).unwrap();
-        tasks.push(service);
+        let services = TIMER_TASKS
+            .each_ref()
+            .map(|task| task.spawn("timers", 4 + random.below(5) as u8, run_timers).unwrap());
+        tasks.extend(services);
         // The main task is one of those which wait for mutexes and thereby influence priorities.
         tasks.push(task::current().unwrap());
         FIRST_PERIOD.store(now().wrapping_add(5), Relaxed);
@@ -451,7 +511,7 @@ fn run(seed: u32) {
 
         // Now that nothing else is going on, the timers can catch up, and everything adds up.
         sim::on_unmask(|| {});
-        while service.resume().is_ok() {}
+        services.iter().for_each(|service| while service.resume().is_ok() {});
         delay(1).unwrap();
 
         let balance = BALANCE.each_ref().map(|n| n.load(Relaxed));
@@ -468,7 +528,7 @@ fn run(seed: u32) {
         }
         assert_eq!(CALLS.load(Relaxed), EXPECTED_CALLS.load(Relaxed));
         let since_first = now().wrapping_sub(FIRST_PERIOD.load(Relaxed));
-        // This task is more urgent than the service, so what is due right now has yet to happen.
+        // This task is more urgent than the services, so what is due right now has yet to happen.
         assert_eq!(PERIODS.load(Relaxed), since_first.div_ceil(PERIOD));
         sim::audit(&tasks);
     });

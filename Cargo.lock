@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "ucosiii-rs"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "cortex-m",
  "defmt",

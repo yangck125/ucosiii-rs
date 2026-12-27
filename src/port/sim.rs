@@ -106,8 +106,8 @@ pub(crate) fn pend_switch() {
 /// Pending switches take place in [`unmask`] already.
 pub(crate) fn barrier() {}
 
-/// Only the canary, as nothing is saved on the simulated stack.
-pub(crate) const GUARD_WORDS: usize = 1;
+/// Nothing is saved on the simulated stack.
+pub(crate) const RESERVED_WORDS: usize = 0;
 
 /// Starts the thread for a task. What serves as its stack pointer is the address of its baton.
 pub(crate) unsafe fn init_context(task: TaskRef, end: *mut u32, entry: Entry, arg: *mut ()) {
@@ -337,5 +337,7 @@ pub fn audit(tasks: &[TaskHandle]) {
     let tasks: Vec<TaskRef> = tasks.iter().map(|task| task.0).collect();
     // `on_unmask` handlers call this too, hence no `critical::with`, which would recurse.
     // SAFETY: this thread has the baton, and there are no interrupts here.
-    kernel::audit(unsafe { Cs::new() }, &tasks);
+    let cs = unsafe { Cs::new() };
+    kernel::audit(cs, &tasks);
+    timer::audit(cs);
 }

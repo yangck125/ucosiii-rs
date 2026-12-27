@@ -4,7 +4,7 @@ use std::{
     mem,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
 };
 
@@ -95,6 +95,107 @@ fn more_urgent_task_starts_immediately() {
         LOG.lock().unwrap().push("main");
         delay(1).unwrap();
         assert_eq!(*LOG.lock().unwrap(), ["urgent", "main", "same"]);
+    });
+}
+
+/// Whoever changes a priority, the task that is the most urgent one from then on runs.
+#[test]
+fn priority_can_be_changed() {
+    static WORKER: Task<256> = Task::new();
+    static LOG: Log<&str> = Log::new(vec![]);
+    fn log(entry: &'static str) {
+        LOG.lock().unwrap().push(entry);
+    }
+    sim::run(10, || {
+        let main = task::current().unwrap();
+        let worker = WORKER
+            .spawn("worker", 15, || {
+                log("worker, now more urgent");
+                assert_eq!(task::current().unwrap().set_priority(12), Ok(5));
+                log("worker, after main has changed its own");
+            })
+            .unwrap();
+        assert_eq!(worker.set_priority(11), Ok(15));
+        log("main, still more urgent");
+        sim::interrupt(|| {
+            assert_eq!(worker.set_priority(5), Ok(11));
+            log("interrupt");
+        });
+        log("main, after the worker has changed its own");
+        assert_eq!(worker.priority(), 12);
+        assert_eq!(main.set_priority(13), Ok(10));
+
+        let expected = [
+            "main, still more urgent",
+            "interrupt",
+            "worker, now more urgent",
+            "main, after the worker has changed its own",
+            "worker, after main has changed its own",
+        ];
+        assert_eq!(*LOG.lock().unwrap(), expected);
+        assert_eq!(worker.state(), TaskState::Dormant);
+        assert_eq!(worker.set_priority(5), Err(Error::NotActive));
+        if let Ok(too_high) = u8::try_from(PRIORITY_LEVELS) {
+            assert_eq!(main.set_priority(too_high), Err(Error::InvalidPriority));
+        }
+        assert_eq!(main.priority(), 13);
+    });
+}
+
+/// A task that becomes as urgent as others comes after them, whatever it is doing at that time.
+#[test]
+fn task_that_becomes_more_urgent_queues_up() {
+    static SEM: Semaphore = Semaphore::new(0);
+    static TASKS: [Task<256>; 4] = [const { Task::new() }; 4];
+    static LOG: Log<usize> = Log::new(vec![]);
+    let activities: [(&str, fn()); 4] = [
+        ("ready", || {}),
+        ("waiting", || SEM.wait().unwrap()),
+        ("delayed", || delay(5).unwrap()),
+        ("suspended", || task::current().unwrap().suspend().unwrap()),
+    ];
+    for (name, activity) in activities {
+        LOG.lock().unwrap().clear();
+        sim::run(1, move || {
+            let tasks = [0, 1, 2, 3].map(|id| {
+                let entry = move || {
+                    activity();
+                    LOG.lock().unwrap().push(id);
+                };
+                TASKS[id].spawn("t", 5 + id as u8, entry).unwrap()
+            });
+            if name != "ready" {
+                delay(1).unwrap();
+            }
+            assert_eq!(tasks[2].set_priority(6), Ok(7));
+            assert_eq!(tasks[3].set_priority(4), Ok(8));
+            assert_eq!(tasks.map(|task| task.priority()), [5, 6, 6, 4]);
+            sim::audit(&tasks);
+
+            // Let them continue, all at the same time.
+            for task in tasks {
+                SEM.signal().unwrap();
+                let _ = task.resume();
+            }
+            delay(10).unwrap();
+            assert_eq!(*LOG.lock().unwrap(), [3, 0, 1, 2], "{name}");
+            SEM.set(0).unwrap();
+        });
+    }
+}
+
+/// A task that becomes less urgent, but not less than others, continues to run.
+#[test]
+fn running_task_can_become_less_urgent() {
+    static OTHER: Task<256> = Task::new();
+    static OTHER_RAN: AtomicBool = AtomicBool::new(false);
+    sim::run(5, || {
+        let me = task::current().unwrap();
+        OTHER.spawn("other", 10, || OTHER_RAN.store(true, Relaxed)).unwrap();
+        assert_eq!(me.set_priority(10), Ok(5));
+        assert!(!OTHER_RAN.load(Relaxed));
+        assert_eq!(me.set_priority(11), Ok(10));
+        assert!(OTHER_RAN.load(Relaxed));
     });
 }
 

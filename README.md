@@ -13,10 +13,13 @@ A preemptive real-time kernel for Cortex-M microcontrollers, written in Rust and
   inheritance works across several mutexes and through chains of waiting tasks.
 - **Message queues and memory pools** pass data on, without copying it if it is large. **Event flags**
   let a task wait for several things at once.
+- **Tasks** can be suspended, get another priority, and be asked to end: `cancel_wait` makes the call
+  in which a task is waiting return an error.
 - **Software timers** call a function once or periodically, and periodic ones do not drift.
 - **Interrupt handlers** call the kernel like tasks do. A task that they wake runs as soon as they
   return. If required, urgent interrupts can be exempted from being masked by the kernel.
-- **Safe**: applications need no `unsafe`, and no heap. Stack overflows are detected.
+- **Safe**: applications need no `unsafe`, and no heap. The MPU stops a task whose stack overflows
+  before it can damage anything else.
 - **Testable**: on a PC, the kernel runs in a deterministic simulation, so `cargo test` can cover
   your tasks and not only the functions they are made of.
 
@@ -99,14 +102,21 @@ for the names you are used to: `OSSemPend` leads to `Semaphore::wait`, for examp
 - **Stack size.** A task that only waits needs 30 to 50 words, depending on what for, and 34 more if
   it uses the FPU. If the kernel is compiled without optimisation, it needs up to 220.
   `TaskHandle::stack_unused` tells how much of its stack a task has never used.
-- **Stack overflow** is noticed at the next context switch, and causes a panic which names the task.
-  Until then, the task may already have overwritten other data.
+- **Stack overflow** causes a panic which names the task. If the chip has an MPU, that happens before
+  other data gets overwritten, as the kernel protects 32 bytes in front of the stack of the running
+  task. A function with a large array that it hardly uses can skip them; `UCOSIII_STACK_GUARD` makes
+  that less likely. Then, or without an MPU, the overflow is only noticed at the next context switch.
 - **Sleep.** When no task is ready, the processor waits for an interrupt with `wfi`. If this makes
   your debugger lose the connection to an STM32, set `DBG_SLEEP` in `DBGMCU_CR`; probe-rs does so by
   itself.
 - **Exceptions.** The kernel defines the handlers of `PendSV` and `SysTick`. To use another timer for
   the ticks, disable the default feature `systick`, start the kernel with `start_without_tick`, and
   call `time::tick` from the interrupt handler of that timer.
+- **Faults** cause a panic as well, since the kernel also defines the handlers of `HardFault` and
+  `MemoryManagement`. To handle them yourself, disable the default feature `fault-handler`, and call
+  `ucosiii::check_stack` in your handler of `HardFault`, which is where stack overflows lead then.
+- **MPU.** The kernel uses region 7. Your application can use the others, but has to enable the MPU
+  before it starts the kernel, see `config::STACK_GUARD`.
 - **Interrupts are masked** while the kernel updates its data. How long that takes depends on the
   number of tasks that are sleeping, or waiting for the same object, and on the number of timers that
   are running, as all these are in sorted lists. It also depends on the size of messages, which are
@@ -129,11 +139,13 @@ UCOSIII_TICK_HZ = "100"
 | `UCOSIII_TICK_HZ` | 1000 | Ticks per second |
 | `UCOSIII_PRIORITY_LEVELS` | 64 | Number of priorities, up to 256 |
 | `UCOSIII_TIME_SLICE` | 10 | Ticks until another task of the same priority gets its turn; 0 for never |
+| `UCOSIII_STACK_GUARD` | 32 | Bytes in front of every stack that the MPU protects: 32, 64, 128, 256, or 0 for none |
 | `UCOSIII_IRQ_CEILING` | 0 | If not 0, interrupts more urgent than this are never masked, but must not call the kernel; see `config::IRQ_CEILING` |
 
 | Feature | Default | |
 |---|---|---|
 | `systick` | yes | Use SysTick for the ticks |
+| `fault-handler` | yes | Turn faults, among them stack overflows, into panics that tell the cause |
 | `defmt` | no | Implement `defmt::Format` for errors and task states |
 
 ## Supported processors
@@ -144,7 +156,7 @@ UCOSIII_TICK_HZ = "100"
 | Cortex-M4, with and without use of the FPU | yes | version 0.1 only, on a Nucleo-F401RE |
 | Cortex-M7 | yes | no |
 
-Cortex-M0, M23 and M33 are not supported.
+The tests in QEMU cover chips with and without an MPU. Cortex-M0, M23 and M33 are not supported.
 
 ## Testing
 
