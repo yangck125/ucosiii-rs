@@ -2,7 +2,7 @@
 
 use std::sync::{
     Mutex as StdMutex,
-    atomic::{AtomicU32, Ordering::Relaxed},
+    atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
 };
 
 use ucosiii::{
@@ -182,12 +182,19 @@ fn yield_lets_peers_run() {
     });
 }
 
-/// Every turn is a full time slice, even if the task gave up the rest of the previous one.
+/// Every turn is a full time slice, even if the task gave up the rest of the previous one, and a
+/// tick occurs before the next task gets to run.
 #[test]
 fn yielding_does_not_shorten_the_next_turn() {
     static TASKS: [Task<256>; 2] = [const { Task::new() }; 2];
     static LOG: Log<usize> = Log::new(vec![]);
+    static YIELDING: AtomicBool = AtomicBool::new(false);
     sim::run(0, || {
+        sim::on_unmask(|| {
+            if YIELDING.swap(false, Relaxed) {
+                sim::tick();
+            }
+        });
         for (id, task) in TASKS.iter().enumerate() {
             let task = task.spawn("t", 10, move || {
                 if id == 0 {
@@ -195,13 +202,14 @@ fn yielding_does_not_shorten_the_next_turn() {
                         LOG.lock().unwrap().push(id);
                         sim::tick();
                     }
+                    YIELDING.store(true, Relaxed);
                     task::yield_now().unwrap();
                 }
                 spin(&LOG, id)
             });
             task.unwrap().set_time_slice(5);
         }
-        delay(18).unwrap();
+        delay(19).unwrap();
         assert_eq!(run_lengths(&LOG), [(0, 3), (1, 5), (0, 5), (1, 5)]);
     });
 }

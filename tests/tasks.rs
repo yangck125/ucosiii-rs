@@ -1,8 +1,11 @@
 //! Spawning, ending, suspending and deleting tasks.
 
-use std::sync::{
-    Arc, Mutex as StdMutex,
-    atomic::{AtomicU32, Ordering::Relaxed},
+use std::{
+    mem,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
 };
 
 use ucosiii::{
@@ -151,19 +154,24 @@ fn delete_in_every_state() {
 #[test]
 fn task_can_delete_itself() {
     static TASK: Task<256> = Task::new();
+    static REFUSED: Log<Error> = Log::new(vec![]);
     sim::run(10, || {
         let task = TASK
             .spawn("t", 5, || {
                 let me = task::current().unwrap();
-                assert_eq!(
-                    sim::with_interrupts_masked(|| me.delete()),
-                    Err(Error::InCriticalSection)
-                );
+                let refused = sim::with_interrupts_masked(|| me.delete());
+                REFUSED.lock().unwrap().push(refused.unwrap_err());
+                let lock = sched::lock().unwrap();
+                let refused = me.delete();
+                drop(lock);
+                REFUSED.lock().unwrap().push(refused.unwrap_err());
                 me.delete().unwrap();
                 unreachable!();
             })
             .unwrap();
         assert_eq!(task.state(), TaskState::Dormant);
+        // Not checked by the task itself, as it would be gone if it was not refused.
+        assert_eq!(*REFUSED.lock().unwrap(), [Error::InCriticalSection, Error::SchedulerLocked]);
         sim::interrupt(|| assert_eq!(task.delete(), Err(Error::InIsr)));
     });
 }
@@ -292,13 +300,34 @@ fn interrupt_can_suspend_current_task() {
     });
 }
 
+/// It would not be running any more if it had not locked the scheduler.
+#[test]
+fn task_can_end_while_suspended() {
+    static TASK: Task<256> = Task::new();
+    static RUNS: AtomicU32 = AtomicU32::new(0);
+    sim::run(10, || {
+        for i in 1..=2 {
+            let task = TASK.spawn("t", 5, || {
+                let me = task::current().unwrap();
+                mem::forget(sched::lock());
+                sim::interrupt(|| me.suspend().unwrap());
+                RUNS.fetch_add(1, Relaxed);
+            });
+            assert_eq!(task.unwrap().state(), TaskState::Dormant);
+            assert_eq!(RUNS.load(Relaxed), i);
+        }
+    });
+}
+
 #[test]
 fn reports_unused_stack() {
-    static TASK: Task<256> = Task::new();
+    static TASKS: [Task<256>; 2] = [const { Task::new() }; 2];
     sim::run(10, || {
         // Tasks run on a separate stack here, so only the closure takes up space.
         let data = [1u32; 50];
-        let task = TASK.spawn("t", 20, move || assert_eq!(data[0], 1)).unwrap();
+        let task = TASKS[0].spawn("t", 20, move || assert_eq!(data[0], 1)).unwrap();
         assert!((190..=206).contains(&task.stack_unused()), "{}", task.stack_unused());
+        let task = TASKS[1].spawn("t", 20, || {}).unwrap();
+        assert!((250..=255).contains(&task.stack_unused()), "{}", task.stack_unused());
     });
 }

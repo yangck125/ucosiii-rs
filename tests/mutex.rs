@@ -128,27 +128,28 @@ fn medium_task_does_not_delay_urgent_one() {
     });
 }
 
-/// Releasing one of several mutexes gives up only what was inherited through that one.
+/// Releasing one of several mutexes gives up only what was inherited through that one, no matter
+/// in which order they are released.
 #[test]
 fn inheritance_is_tracked_per_mutex() {
-    static A: Mutex<()> = Mutex::new(());
-    static B: Mutex<()> = Mutex::new(());
-    static C: Mutex<()> = Mutex::new(());
+    static MUTEXES: [Mutex<()>; 3] = [const { Mutex::new(()) }; 3];
     static WAITERS: [Task<256>; 2] = [const { Task::new() }; 2];
     sim::run(20, || {
-        let a = A.lock().unwrap();
-        let b = B.lock().unwrap();
-        let c = C.lock().unwrap();
-        WAITERS[0].spawn("waits for a", 5, || drop(A.lock())).unwrap();
-        assert_eq!(my_priority(), 5);
-        WAITERS[1].spawn("waits for b", 3, || drop(B.lock())).unwrap();
-        assert_eq!(my_priority(), 3);
-        drop(c);
-        assert_eq!(my_priority(), 3);
-        drop(b);
-        assert_eq!(my_priority(), 5);
-        drop(a);
-        assert_eq!(my_priority(), 20);
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let mut guards = MUTEXES.each_ref().map(|mutex| Some(mutex.lock().unwrap()));
+            // Nobody waits for the last one.
+            let mut inherited = [5, 3, 20];
+            for (i, task) in WAITERS.iter().enumerate() {
+                task.spawn("waits", inherited[i], move || drop(MUTEXES[i].lock())).unwrap();
+            }
+            for i in order {
+                assert_eq!(Some(my_priority()), inherited.into_iter().min());
+                drop(guards[i].take());
+                inherited[i] = 20;
+            }
+            assert_eq!(my_priority(), 20);
+            assert!(MUTEXES.iter().all(|mutex| mutex.owner().is_none()));
+        }
     });
 }
 

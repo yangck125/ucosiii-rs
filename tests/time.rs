@@ -65,6 +65,7 @@ fn delays_work_across_counter_overflow() {
 fn longest_delay_sorts_last() {
     static TASKS: [Task<256>; 2] = [const { Task::new() }; 2];
     sim::run(0, || {
+        delay(10).unwrap();
         let long = TASKS[0].spawn("long", 10, || delay(u32::MAX)).unwrap();
         let short = TASKS[1].spawn("short", 10, || delay(5)).unwrap();
         delay(10).unwrap();
