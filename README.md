@@ -162,14 +162,14 @@ The minimum supported version of Rust is 1.88.
 
 ## Supported processors
 
-| | Target | Tested in QEMU | Tested on hardware |
-|---|---|---|---|
-| Cortex-M0, M0+ | `thumbv6m-none-eabi` | yes | no |
-| Cortex-M3 | `thumbv7m-none-eabi` | yes | no |
-| Cortex-M4 | `thumbv7em-none-eabi`, `…eabihf` | yes | version 0.1 only, on a Nucleo-F401RE |
-| Cortex-M7 | `thumbv7em-none-eabi`, `…eabihf` | yes | no |
-| Cortex-M23 | `thumbv8m.base-none-eabi` | on a Cortex-M33, as QEMU does not have an M23 | no |
-| Cortex-M33 | `thumbv8m.main-none-eabi`, `…eabihf` | yes | no |
+| | Target | Tested in QEMU |
+|---|---|---|
+| Cortex-M0, M0+ | `thumbv6m-none-eabi` | yes |
+| Cortex-M3 | `thumbv7m-none-eabi` | yes |
+| Cortex-M4 | `thumbv7em-none-eabi`, `…eabihf` | yes |
+| Cortex-M7 | `thumbv7em-none-eabi`, `…eabihf` | yes |
+| Cortex-M23 | `thumbv8m.base-none-eabi` | on a Cortex-M33, as QEMU does not have an M23 |
+| Cortex-M33 | `thumbv8m.main-none-eabi`, `…eabihf` | yes |
 
 The tests cover chips with and without FPU and MPU, and both the secure and the non-secure state of
 chips with TrustZone. A Cortex-M55 or M85 should work like a Cortex-M33.
@@ -224,8 +224,8 @@ With `--target`, the tests in `qemu` run on another processor:
 cd qemu && cargo test --release --target thumbv6m-none-eabi
 ```
 
-They are also meant to run on real ones, although nobody has tried that yet. For a Nucleo-F401RE, this
-requires [probe-rs](https://probe.rs) 0.25 or newer. To add another board, see `qemu/build.rs`.
+They are also meant to run on real ones. For a Nucleo-F401RE, this requires
+[probe-rs](https://probe.rs) 0.25 or newer. To add another board, see `qemu/build.rs`.
 
 ```bash
 cd qemu && BOARD=nucleo-f401re cargo test --release
